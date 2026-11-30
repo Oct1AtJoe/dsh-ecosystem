@@ -17,6 +17,7 @@
 import { createElement, useCallback, useEffect, useState } from 'react'
 import { GitPanelApi } from './api.ts'
 import { GitPanel } from './Panel.tsx'
+import { DEFAULT_DIFF_SCOPE, type DiffScope } from './diff-scope.ts'
 import type { GitStatusCache } from './git-status.ts'
 import { reviewStore } from './review/review-store.ts'
 
@@ -86,11 +87,16 @@ export function GitTabBody(props: GitTabBodyProps): React.ReactElement {
     return sessions.list.subscribe(update)
   }, [sessions, statusCache, uuid])
 
-  /** 点变更文件：在中间会话主区域的「审查」Tab 里显示该文件的差异（不再开右侧栏标签）。 */
-  const openDiff = useCallback((relative: string): boolean => {
+  /**
+   * 点变更文件：在中间会话主区域的「审查」Tab 里显示该文件的差异（不再开右侧栏标签）。
+   *
+   * `scope` 决定看哪一段：面板的「更改」组传 `unstaged`（暂存区↔工作区），
+   * 「已暂存的更改」组传 `staged`（HEAD↔暂存区）；缺省仍是 HEAD↔工作区。
+   */
+  const openDiff = useCallback((relative: string, scope: DiffScope = DEFAULT_DIFF_SCOPE): boolean => {
     if (uuid === '' || relative === '') return false
     try {
-      reviewStore.selectChangesFileAndActivate(uuid, relative)
+      reviewStore.selectChangesFileAndActivate(uuid, relative, scope)
       return true
     } catch (error) {
       console.warn('dsh-git-panel: open diff failed', error)

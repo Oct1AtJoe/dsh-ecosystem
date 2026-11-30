@@ -39,6 +39,8 @@ export const REVIEW_STYLE = `
   flex-direction: column;
   position: relative;
   overflow: hidden;
+  /* 隔离渲染：外层会话区抖动不再触发审阅区内部重排/重绘（大 diff 更明显）。 */
+  contain: layout paint;
 }
 
 /* 「被上边元素盖住」的根因是审查区的**背景**紧贴 tab 分隔线（实测间距仅 1px）。
@@ -373,6 +375,12 @@ export const REVIEW_STYLE = `
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
+}
+/* 兜底防御 dsh-perf-boost 误将审阅区列表标为 .dpb-cv（19px 行高被错估成 48px 会导致闪烁跳动） */
+.dsh-review-root .dpb-cv > *,
+.dsh-review-root .dpb-cv pre {
+  content-visibility: visible !important;
+  contain-intrinsic-size: none !important;
 }
 .dsh-review-row {
   grid-template-columns: 44px minmax(0, 1fr) 44px minmax(0, 1fr);

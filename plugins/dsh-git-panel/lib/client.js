@@ -95,11 +95,22 @@ var GitPanelApi = class {
   status(path) {
     return post("/git-panel/status", { path });
   }
-  diffFile(path, file) {
-    return post("/git-panel/diff", { path, file });
+  diffFile(path, file, scope = "worktree") {
+    return post("/git-panel/diff", { path, file, scope });
+  }
+  /** 单个文件在指定作用域下的增删行数（git numstat），让中间区头部与右侧面板同源。 */
+  diffStat(path, file, scope = "worktree") {
+    return post(
+      "/git-panel/diff-stat",
+      { path, file, scope }
+    );
   }
   showHead(path, file) {
     return post("/git-panel/show-head", { path, file });
+  }
+  /** 暂存区（index）中该文件的内容；不在 index 时宿主返回 `not-in-index`。 */
+  showIndex(path, file) {
+    return post("/git-panel/show-index", { path, file });
   }
   saveFile(path, file, content) {
     return post("/git-panel/save-file", { path, file, content });
@@ -250,6 +261,13 @@ var DICTS = {
     "guide.gitDescription": "\u7BA1\u7406\u5206\u652F\u4E0E\u63D0\u4EA4\uFF0C\u5904\u7406\u4EE3\u7801\u51B2\u7A81",
     "panel.cancelOp": "\u53D6\u6D88\u5F53\u524D\u64CD\u4F5C",
     "diff.tagNew": "\u65B0\u589E",
+    "diff.scope.staged": "\u5DF2\u6682\u5B58",
+    "diff.scope.unstaged": "\u672A\u6682\u5B58",
+    "diff.scope.stagedHint": "\u5F53\u524D\u5BF9\u6BD4\uFF1AHEAD \u2194 \u6682\u5B58\u533A\uFF08git diff --cached\uFF09",
+    "diff.scope.unstagedHint": "\u5F53\u524D\u5BF9\u6BD4\uFF1A\u6682\u5B58\u533A \u2194 \u5DE5\u4F5C\u533A\uFF08git diff\uFF09",
+    "diff.notInIndex": "\u6682\u5B58\u533A\u4E2D\u4E0D\u5B58\u5728",
+    "diff.notInIndexHint": "\u6682\u5B58\u533A\u4E2D\u6CA1\u6709\u8FD9\u4E2A\u6587\u4EF6\uFF08\u672A\u8DDF\u8E2A\uFF0C\u6216\u5DF2\u6682\u5B58\u5220\u9664\uFF09",
+    "diff.emptyScope": "\u5F53\u524D\u4F5C\u7528\u57DF\u5185\u6CA1\u6709\u5DEE\u5F02",
     "diff.fontSizeGroup": "\u5B57\u53F7",
     "diff.stage": "\u6682\u5B58",
     "diff.unstage": "\u53D6\u6D88\u6682\u5B58",
@@ -491,6 +509,13 @@ var DICTS = {
     "guide.gitDescription": "Manage branches, commits and conflicts",
     "panel.cancelOp": "Cancel the current operation",
     "diff.tagNew": "New",
+    "diff.scope.staged": "Staged",
+    "diff.scope.unstaged": "Unstaged",
+    "diff.scope.stagedHint": "Comparing HEAD \u2194 index (git diff --cached)",
+    "diff.scope.unstagedHint": "Comparing index \u2194 working tree (git diff)",
+    "diff.notInIndex": "Not in index",
+    "diff.notInIndexHint": "This file is not in the index (untracked, or staged for deletion)",
+    "diff.emptyScope": "No differences in this scope",
     "diff.fontSizeGroup": "Font size",
     "diff.stage": "Stage",
     "diff.unstage": "Unstage",
@@ -732,6 +757,13 @@ var DICTS = {
     "guide.gitDescription": "Gestiona ramas, commits y conflictos",
     "panel.cancelOp": "Cancelar la operaci\xF3n actual",
     "diff.tagNew": "Nuevo",
+    "diff.scope.staged": "Preparado",
+    "diff.scope.unstaged": "Sin preparar",
+    "diff.scope.stagedHint": "Comparando HEAD \u2194 \xEDndice (git diff --cached)",
+    "diff.scope.unstagedHint": "Comparando \xEDndice \u2194 \xE1rbol de trabajo (git diff)",
+    "diff.notInIndex": "No est\xE1 en el \xEDndice",
+    "diff.notInIndexHint": "Este archivo no est\xE1 en el \xEDndice (sin seguimiento o preparado para eliminar)",
+    "diff.emptyScope": "No hay diferencias en este \xE1mbito",
     "diff.fontSizeGroup": "Tama\xF1o de fuente",
     "diff.stage": "Preparar",
     "diff.unstage": "Quitar del \xEDndice",
@@ -1220,6 +1252,35 @@ function classifyChanges(changes, stats) {
   };
 }
 
+// src/client/diff-scope.ts
+var DEFAULT_DIFF_SCOPE = "worktree";
+function parseScope(raw) {
+  return raw === "staged" || raw === "unstaged" ? raw : DEFAULT_DIFF_SCOPE;
+}
+function scopeQuery(scope) {
+  return scope === DEFAULT_DIFF_SCOPE ? "" : `?stage=${scope}`;
+}
+function needsIndex(scope) {
+  return scope !== "worktree";
+}
+function needsHead(scope) {
+  return scope !== "unstaged";
+}
+function rightIsWorking(scope) {
+  return scope !== "staged";
+}
+function resolveScopeSources(input) {
+  if (input.scope === "staged") {
+    return { left: input.head, right: input.index, editable: false, toggle: "unstage" };
+  }
+  if (input.scope === "unstaged") {
+    return { left: input.index, right: input.working, editable: true, toggle: "stage" };
+  }
+  const code = input.statusCode ?? "";
+  const hasStaged = code !== "" && code[0] !== " " && code[0] !== "?";
+  return { left: input.head, right: input.working, editable: true, toggle: hasStaged ? "unstage" : "stage" };
+}
+
 // src/client/graph.ts
 function layoutGraph(commits) {
   const activeLanes = [];
@@ -1442,8 +1503,11 @@ var ReviewStore = class {
   /** 纯内存存储：按会话隔离目标提交，不写入 localStorage/sessionStorage */
   targetsBySession = /* @__PURE__ */ new Map();
   /**
-   * 按会话隔离的「工作区变更」选中文件（工作区相对路径）。
+   * 按会话隔离的「工作区变更」选中项：文件（工作区相对路径）+ diff 作用域。
    * 与提交审查共用同一个中间 Tab：有提交目标时看提交，否则看工作区。
+   *
+   * 作用域必须和文件一起存：同一个文件可能同时出现在「已暂存的更改」与「更改」
+   * 两组里，只记路径会让两个入口打开同一份全量 diff（本次修复的 bug）。
    */
   changesBySession = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
@@ -1466,7 +1530,12 @@ var ReviewStore = class {
   /** 读取当前会话选中的工作区变更文件。 */
   getChangesFile(sessionId) {
     if (!sessionId) return null;
-    return this.changesBySession.get(sessionId) ?? null;
+    return this.changesBySession.get(sessionId)?.file ?? null;
+  }
+  /** 读取当前会话选中文件的 diff 作用域（无选中时为默认作用域）。 */
+  getChangesScope(sessionId) {
+    if (!sessionId) return DEFAULT_DIFF_SCOPE;
+    return this.changesBySession.get(sessionId)?.scope ?? DEFAULT_DIFF_SCOPE;
   }
   /**
    * 退出工作区变更视图，回到图谱。
@@ -1479,13 +1548,18 @@ var ReviewStore = class {
       this.notify();
     }
   }
-  /** 设定当前会话选中的工作区变更文件（传 undefined 表示未选中）。 */
-  setChangesFile(sessionId, file) {
+  /** 设定当前会话选中的工作区变更文件与作用域（传 undefined 表示未选中）。 */
+  setChangesFile(sessionId, file, scope = DEFAULT_DIFF_SCOPE) {
     if (!sessionId) return;
-    const next = file === void 0 || file === "" ? void 0 : file;
-    if (this.changesBySession.get(sessionId) === next) return;
-    if (next === void 0) this.changesBySession.delete(sessionId);
-    else this.changesBySession.set(sessionId, next);
+    const next = file === void 0 || file === "" ? void 0 : { file, scope };
+    const held = this.changesBySession.get(sessionId);
+    if (next === void 0) {
+      if (held === void 0) return;
+      this.changesBySession.delete(sessionId);
+    } else {
+      if (held !== void 0 && held.file === next.file && held.scope === next.scope) return;
+      this.changesBySession.set(sessionId, next);
+    }
     this.notify();
   }
   /**
@@ -1494,10 +1568,10 @@ var ReviewStore = class {
    * @param sessionId - 会话 id。
    * @param file - 工作区相对路径。
    */
-  selectChangesFileAndActivate(sessionId, file) {
+  selectChangesFileAndActivate(sessionId, file, scope = DEFAULT_DIFF_SCOPE) {
     if (!sessionId || !file) return;
     this.targetsBySession.delete(sessionId);
-    this.changesBySession.set(sessionId, file);
+    this.changesBySession.set(sessionId, { file, scope });
     this.notify();
     this.activateTab();
   }
@@ -1551,6 +1625,12 @@ function useChangesFile(sessionId) {
   return (0, import_react3.useSyncExternalStore)(
     (cb) => reviewStore.subscribe(cb),
     () => reviewStore.getChangesFile(sessionId)
+  );
+}
+function useChangesScope(sessionId) {
+  return (0, import_react3.useSyncExternalStore)(
+    (cb) => reviewStore.subscribe(cb),
+    () => reviewStore.getChangesScope(sessionId)
   );
 }
 function useReviewTarget(sessionId) {
@@ -1641,7 +1721,7 @@ body[data-ds-custom-theme] .dsh-gp-changes-pre {
 .dsh-gp-tabs { display:flex; border-bottom:1px solid var(--border); }
 .dsh-gp-tab { flex:1; text-align:center; padding:6px 0; cursor:pointer; color:var(--muted); }
 .dsh-gp-tab.active { color:var(--accent); border-bottom:2px solid var(--accent); font-weight:600; }
-.dsh-gp-body { flex:1; overflow:auto; padding:4px 0; }
+.dsh-gp-body { flex:1; overflow:auto; padding:4px 0; scrollbar-gutter: stable; }
 .dsh-gp-section { padding:8px 10px 4px; color:var(--muted); font-size:12px; font-weight:600;
   text-transform:uppercase; letter-spacing:0.4px; }
 .dsh-gp-branch-search { width:calc(100% - 16px); margin:4px 8px 4px; padding:4px 8px; font-size:12px;
@@ -2781,6 +2861,7 @@ function GitPanel(props) {
     [changes, stagedStats, unstagedStats]
   );
   const [diffState, setDiffState] = (0, import_react4.useState)(null);
+  const isDiffActive = (file, scope) => diffState !== null && diffState.file === file && diffState.scope === scope;
   const diffStateRef = (0, import_react4.useRef)(diffState);
   diffStateRef.current = diffState;
   const [branchSearch, setBranchSearch] = (0, import_react4.useState)("");
@@ -2853,8 +2934,10 @@ function GitPanel(props) {
       const result = await api.status(path);
       const output = result.ok ? result.value.output : "";
       setStatusText(output);
-      setStagedStats(result.ok && result.value.stagedStats ? result.value.stagedStats : {});
-      setUnstagedStats(result.ok && result.value.unstagedStats ? result.value.unstagedStats : {});
+      const nextStaged = result.ok && result.value.stagedStats ? result.value.stagedStats : {};
+      const nextUnstaged = result.ok && result.value.unstagedStats ? result.value.unstagedStats : {};
+      setStagedStats((prev) => JSON.stringify(prev) === JSON.stringify(nextStaged) ? prev : nextStaged);
+      setUnstagedStats((prev) => JSON.stringify(prev) === JSON.stringify(nextUnstaged) ? prev : nextUnstaged);
       const list = [];
       for (const line of output.split("\n")) {
         if (line.trim() === "" || line.length < 4) continue;
@@ -2862,13 +2945,22 @@ function GitPanel(props) {
         const file = line.slice(3).trim();
         if (file !== "") list.push({ code, file });
       }
-      setChanges(list);
+      setChanges((prev) => {
+        if (prev.length !== list.length) return list;
+        for (let i = 0; i < list.length; i += 1) {
+          const a = prev[i];
+          const b = list[i];
+          if (a === void 0 || b === void 0) return list;
+          if (a.code !== b.code || a.file !== b.file) return list;
+        }
+        return prev;
+      });
       if (result.ok && list.length === 0) setDiffState(null);
-      const viewingFile = diffStateRef.current?.file;
-      if (viewingFile) {
-        void api.diffFile(path, viewingFile).then((res) => {
+      const viewing = diffStateRef.current;
+      if (viewing !== null) {
+        void api.diffFile(path, viewing.file, viewing.scope).then((res) => {
           if (res.ok) {
-            setDiffState((prev) => prev && prev.file === viewingFile ? { ...prev, content: res.value.output } : prev);
+            setDiffState((prev) => prev && prev.file === viewing.file && prev.scope === viewing.scope ? { ...prev, content: res.value.output } : prev);
           }
         });
       }
@@ -2886,19 +2978,20 @@ function GitPanel(props) {
       stashInFlightRef.current = false;
     }
   }, [path, api]);
-  const loadDiff = (0, import_react4.useCallback)(async (file) => {
+  const loadDiff = (0, import_react4.useCallback)(async (file, scope = DEFAULT_DIFF_SCOPE) => {
     if (!path) return;
-    if (onOpenDiff !== void 0 && onOpenDiff(file)) {
+    if (onOpenDiff !== void 0 && onOpenDiff(file, scope)) {
       if (diffStateRef.current !== null) setDiffState(null);
       return;
     }
-    if (diffStateRef.current?.file === file) {
+    const held = diffStateRef.current;
+    if (held !== null && held.file === file && held.scope === scope) {
       setDiffState(null);
       return;
     }
-    setDiffState({ file, content: "", busy: true });
-    const result = await api.diffFile(path, file);
-    setDiffState({ file, content: result.ok ? result.value.output : tError(result.error?.code, result.error?.message ?? ""), busy: false });
+    setDiffState({ file, scope, content: "", busy: true });
+    const result = await api.diffFile(path, file, scope);
+    setDiffState({ file, scope, content: result.ok ? result.value.output : tError(result.error?.code, result.error?.message ?? ""), busy: false });
   }, [path, api, onOpenDiff]);
   (0, import_react4.useEffect)(() => {
     void (async () => {
@@ -3443,7 +3536,7 @@ function GitPanel(props) {
                     ] })
                   }
                 ),
-                !collapsedGroups["conflicts"] ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-gp-changes-list", children: conflicts.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: `dsh-gp-changes-item${diffState?.file === c.file ? " active" : ""}`, onClick: () => void loadDiff(c.file), children: [
+                !collapsedGroups["conflicts"] ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-gp-changes-list", children: conflicts.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: `dsh-gp-changes-item${isDiffActive(c.file, "worktree") ? " active" : ""}`, onClick: () => void loadDiff(c.file, "worktree"), children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChangeBadge, { code: c.code }),
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-gp-changes-file", title: c.file, children: c.file }),
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileStats, { insertions: c.insertions, deletions: c.deletions })
@@ -3479,7 +3572,7 @@ function GitPanel(props) {
                     ]
                   }
                 ),
-                !collapsedGroups["staged"] ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-gp-changes-list", children: staged.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: `dsh-gp-changes-item${diffState?.file === c.file ? " active" : ""}`, onClick: () => void loadDiff(c.file), children: [
+                !collapsedGroups["staged"] ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-gp-changes-list", children: staged.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: `dsh-gp-changes-item${isDiffActive(c.file, "staged") ? " active" : ""}`, onClick: () => void loadDiff(c.file, "staged"), children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChangeBadge, { code: c.code }),
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-gp-changes-file", title: c.file, children: c.file }),
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileStats, { insertions: c.insertions, deletions: c.deletions }),
@@ -3573,8 +3666,8 @@ function GitPanel(props) {
                 !collapsedGroups["unstaged"] ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-gp-changes-list", children: unstaged.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
                   "div",
                   {
-                    className: `dsh-gp-changes-item${diffState?.file === c.file ? " active" : ""}`,
-                    onClick: () => void loadDiff(c.file),
+                    className: `dsh-gp-changes-item${isDiffActive(c.file, "unstaged") ? " active" : ""}`,
+                    onClick: () => void loadDiff(c.file, "unstaged"),
                     children: [
                       /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChangeBadge, { code: c.code }),
                       /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-gp-changes-file", title: c.file, children: c.file }),
@@ -4134,10 +4227,10 @@ function GitTabBody(props) {
     update();
     return sessions.list.subscribe(update);
   }, [sessions, statusCache, uuid]);
-  const openDiff = (0, import_react5.useCallback)((relative) => {
+  const openDiff = (0, import_react5.useCallback)((relative, scope = DEFAULT_DIFF_SCOPE) => {
     if (uuid === "" || relative === "") return false;
     try {
-      reviewStore.selectChangesFileAndActivate(uuid, relative);
+      reviewStore.selectChangesFileAndActivate(uuid, relative, scope);
       return true;
     } catch (error) {
       console.warn("dsh-git-panel: open diff failed", error);
@@ -4271,7 +4364,7 @@ var import_react13 = require("react");
 var import_react7 = require("react");
 
 // src/client/diff.ts
-var LCS_CELL_CAP = 4e6;
+var LCS_CELL_CAP = 32e6;
 function splitLines(text) {
   if (text === "") return [];
   return text.replace(/\r\n?/gu, "\n").split("\n");
@@ -4359,7 +4452,8 @@ function lcsScript(left, right) {
   const rows = left.length;
   const columns = right.length;
   const width = columns + 1;
-  const table = new Int32Array((rows + 1) * width);
+  const total = (rows + 1) * width;
+  const table = rows <= 65535 && columns <= 65535 ? new Uint16Array(total) : new Int32Array(total);
   for (let i2 = rows - 1; i2 >= 0; i2 -= 1) {
     for (let j2 = columns - 1; j2 >= 0; j2 -= 1) {
       table[i2 * width + j2] = left[i2] === right[j2] ? (table[(i2 + 1) * width + j2 + 1] ?? 0) + 1 : Math.max(table[(i2 + 1) * width + j2] ?? 0, table[i2 * width + j2 + 1] ?? 0);
@@ -4466,44 +4560,48 @@ function buildDiffDisplay(rows, expanded, expandAll = false) {
 var DiffTable = (0, import_react6.memo)(function DiffTable2(props) {
   const { items, mode, onExpandGap, gapLabel, fontSize, wrap = true } = props;
   const style = fontSize === void 0 ? void 0 : { fontSize: `${fontSize}px` };
-  return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: `dsh-review-table${wrap ? " wrap" : ""}`, style, children: items.map((item) => {
-    if (item.kind === "gap") {
-      return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-        "button",
-        {
-          type: "button",
-          onClick: () => onExpandGap((item.from ?? 0) - DIFF_CONTEXT_LINES),
-          className: "dsh-review-gap-bar",
-          children: gapLabel((item.to ?? 0) - (item.from ?? 0))
-        },
-        item.key
-      );
-    }
-    const row = item.row;
-    if (mode === "unified") {
-      const isIns = row.kind === "ins";
-      const isDel2 = row.kind === "del";
-      const num = isDel2 ? row.left?.num : row.right?.num ?? row.left?.num;
-      const text = isDel2 ? row.left?.text : row.right?.text ?? row.left?.text;
-      const rowCls2 = isIns ? " dsh-review-row-u-add" : isDel2 ? " dsh-review-row-u-del" : "";
-      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: `dsh-review-row-u${rowCls2}`, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-review-cell-no-u", children: num ?? "" }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-review-cell-txt", children: text ?? "" })
+  return (
+    // 使用 <article> 而非 <div>：避开 dsh-perf-boost 的 querySelectorAll('div,ul,ol,section,main') 误扫，
+    // 防止其每 2.5s 给高密度 diff 表注入 .dpb-cv (content-visibility:auto + 48px 错估行高) 引发闪烁。
+    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("article", { className: `dsh-review-table${wrap ? " wrap" : ""}`, style, children: items.map((item) => {
+      if (item.kind === "gap") {
+        return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+          "button",
+          {
+            type: "button",
+            onClick: () => onExpandGap((item.from ?? 0) - DIFF_CONTEXT_LINES),
+            className: "dsh-review-gap-bar",
+            children: gapLabel((item.to ?? 0) - (item.from ?? 0))
+          },
+          item.key
+        );
+      }
+      const row = item.row;
+      if (mode === "unified") {
+        const isIns = row.kind === "ins";
+        const isDel2 = row.kind === "del";
+        const num = isDel2 ? row.left?.num : row.right?.num ?? row.left?.num;
+        const text = isDel2 ? row.left?.text : row.right?.text ?? row.left?.text;
+        const rowCls2 = isIns ? " dsh-review-row-u-add" : isDel2 ? " dsh-review-row-u-del" : "";
+        return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: `dsh-review-row-u${rowCls2}`, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-review-cell-no-u", children: num ?? "" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-review-cell-txt", children: text ?? "" })
+        ] }, item.key);
+      }
+      const isAdd = row.kind === "ins";
+      const isDel = row.kind === "del";
+      const isPair = row.kind === "change";
+      const rowCls = isAdd ? " dsh-review-row-add" : isDel ? " dsh-review-row-del" : isPair ? " dsh-review-row-pair" : "";
+      const leftHatched = row.left === void 0;
+      const rightHatched = row.right === void 0;
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: `dsh-review-row${rowCls}`, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-no${leftHatched ? " dsh-review-hatched" : ""}`, children: row.left ? row.left.num : "" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-txt${leftHatched ? " dsh-review-hatched" : ""}`, children: row.left ? row.left.text : "" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-no${rightHatched ? " dsh-review-hatched" : ""}`, children: row.right ? row.right.num : "" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-txt${rightHatched ? " dsh-review-hatched" : ""}`, children: row.right ? row.right.text : "" })
       ] }, item.key);
-    }
-    const isAdd = row.kind === "ins";
-    const isDel = row.kind === "del";
-    const isPair = row.kind === "change";
-    const rowCls = isAdd ? " dsh-review-row-add" : isDel ? " dsh-review-row-del" : isPair ? " dsh-review-row-pair" : "";
-    const leftHatched = row.left === void 0;
-    const rightHatched = row.right === void 0;
-    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: `dsh-review-row${rowCls}`, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-no${leftHatched ? " dsh-review-hatched" : ""}`, children: row.left ? row.left.num : "" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-txt${leftHatched ? " dsh-review-hatched" : ""}`, children: row.left ? row.left.text : "" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-no${rightHatched ? " dsh-review-hatched" : ""}`, children: row.right ? row.right.num : "" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `dsh-review-cell-txt${rightHatched ? " dsh-review-hatched" : ""}`, children: row.right ? row.right.text : "" })
-    ] }, item.key);
-  }) });
+    }) })
+  );
 });
 
 // src/client/review/CommitDiffPanel.tsx
@@ -5091,6 +5189,8 @@ var REVIEW_STYLE = `
   flex-direction: column;
   position: relative;
   overflow: hidden;
+  /* \u9694\u79BB\u6E32\u67D3\uFF1A\u5916\u5C42\u4F1A\u8BDD\u533A\u6296\u52A8\u4E0D\u518D\u89E6\u53D1\u5BA1\u9605\u533A\u5185\u90E8\u91CD\u6392/\u91CD\u7ED8\uFF08\u5927 diff \u66F4\u660E\u663E\uFF09\u3002 */
+  contain: layout paint;
 }
 
 /* \u300C\u88AB\u4E0A\u8FB9\u5143\u7D20\u76D6\u4F4F\u300D\u7684\u6839\u56E0\u662F\u5BA1\u67E5\u533A\u7684**\u80CC\u666F**\u7D27\u8D34 tab \u5206\u9694\u7EBF\uFF08\u5B9E\u6D4B\u95F4\u8DDD\u4EC5 1px\uFF09\u3002
@@ -5425,6 +5525,12 @@ var REVIEW_STYLE = `
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
+}
+/* \u515C\u5E95\u9632\u5FA1 dsh-perf-boost \u8BEF\u5C06\u5BA1\u9605\u533A\u5217\u8868\u6807\u4E3A .dpb-cv\uFF0819px \u884C\u9AD8\u88AB\u9519\u4F30\u6210 48px \u4F1A\u5BFC\u81F4\u95EA\u70C1\u8DF3\u52A8\uFF09 */
+.dsh-review-root .dpb-cv > *,
+.dsh-review-root .dpb-cv pre {
+  content-visibility: visible !important;
+  contain-intrinsic-size: none !important;
 }
 .dsh-review-row {
   grid-template-columns: 44px minmax(0, 1fr) 44px minmax(0, 1fr);
@@ -5777,23 +5883,25 @@ function parseFileAddress(address) {
   if (typeof address !== "string" || !address.startsWith(FILE_PREFIX)) return void 0;
   const cut = address.search(/[?#]/u);
   const rest = address.slice(FILE_PREFIX.length, cut === -1 ? void 0 : cut);
+  const query = cut === -1 ? "" : address.slice(cut);
   const segments = rest.split("/");
-  const scope = segments.shift();
-  if (scope !== "session") return void 0;
+  const head = segments.shift();
+  if (head !== "session") return void 0;
   const session = segments.shift();
   if (session === void 0 || session === "" || segments.length === 0) return void 0;
   try {
     return {
       sessionId: decodeURIComponent(session),
-      path: segments.map((segment) => decodeURIComponent(segment)).join("/")
+      path: segments.map((segment) => decodeURIComponent(segment)).join("/"),
+      scope: parseScope(new URLSearchParams(query).get("stage"))
     };
   } catch {
     return void 0;
   }
 }
-function addressOf(sessionId, relative) {
+function addressOf(sessionId, relative, scope = DEFAULT_DIFF_SCOPE) {
   const encoded = relative.split("/").map((segment) => encodeURIComponent(segment)).join("/");
-  return `${FILE_PREFIX}session/${encodeURIComponent(sessionId)}/${encoded}`;
+  return `${FILE_PREFIX}session/${encodeURIComponent(sessionId)}/${encoded}${scopeQuery(scope)}`;
 }
 function basenameOf(path) {
   const normalized = path.replace(/\\/gu, "/").replace(/\/+$/u, "");
@@ -5891,16 +5999,20 @@ function GitDiffView(props) {
   const parsed = (0, import_react11.useMemo)(() => parseFileAddress(address), [address]);
   const sessionId = parsed?.sessionId ?? "";
   const file = parsed?.path ?? "";
+  const scope = parsed?.scope ?? DEFAULT_DIFF_SCOPE;
   const [api] = (0, import_react11.useState)(() => props.api ?? new GitPanelApi());
   const [cwd, setCwd] = (0, import_react11.useState)(() => readCwd(props.sessions, sessionId));
   const [head, setHead] = (0, import_react11.useState)("");
+  const [index, setIndex] = (0, import_react11.useState)("");
   const [working, setWorking] = (0, import_react11.useState)("");
   const [baseline, setBaseline] = (0, import_react11.useState)("");
   const [status, setStatus] = (0, import_react11.useState)(void 0);
   const [statusCode, setStatusCode] = (0, import_react11.useState)(void 0);
+  const [notInIndex, setNotInIndex] = (0, import_react11.useState)(false);
   const [isNew, setIsNew] = (0, import_react11.useState)(false);
   const [missing, setMissing] = (0, import_react11.useState)(false);
   const [binary, setBinary] = (0, import_react11.useState)(false);
+  const [hostStat, setHostStat] = (0, import_react11.useState)(null);
   const [error, setError] = (0, import_react11.useState)(null);
   const [loading, setLoading] = (0, import_react11.useState)(true);
   const [mode, setMode] = (0, import_react11.useState)("split");
@@ -5911,33 +6023,66 @@ function GitDiffView(props) {
   const [note, setNote] = (0, import_react11.useState)(null);
   const [fontSize, setFontSize] = (0, import_react11.useState)(12);
   const scrollRef = (0, import_react11.useRef)(null);
+  const loadSeq = (0, import_react11.useRef)(0);
+  const lastGoodCwdRef = (0, import_react11.useRef)("");
+  const lastLoadRef = (0, import_react11.useRef)({ key: "", at: 0 });
   (0, import_react11.useEffect)(() => {
     if (!props.sessions) return void 0;
-    const update = () => setCwd(readCwd(props.sessions, sessionId));
+    const update = () => {
+      const next = readCwd(props.sessions, sessionId);
+      if (next !== "") lastGoodCwdRef.current = next;
+      const resolved = next !== "" ? next : lastGoodCwdRef.current;
+      setCwd((prev) => prev === resolved ? prev : resolved);
+    };
     update();
     return props.sessions.list.subscribe(update);
   }, [props.sessions, sessionId]);
   const load = (0, import_react11.useCallback)(async () => {
     if (cwd === "" || file === "") return;
+    const dedupKey = `${file}|${scope}|${cwd}`;
+    if (lastLoadRef.current.key === dedupKey && Date.now() - lastLoadRef.current.at < 800) return;
+    const token = loadSeq.current + 1;
+    loadSeq.current = token;
     setLoading(true);
     setError(null);
     try {
-      const [headResult, workResult, statusResult] = await Promise.all([
-        api.showHead(cwd, file),
-        api.readFile(cwd, file),
-        api.fileStatus(cwd)
+      const [headResult, indexResult, workResult, statusResult, statResult] = await Promise.all([
+        needsHead(scope) ? api.showHead(cwd, file) : Promise.resolve(null),
+        needsIndex(scope) ? api.showIndex(cwd, file) : Promise.resolve(null),
+        rightIsWorking(scope) ? api.readFile(cwd, file) : Promise.resolve(null),
+        api.fileStatus(cwd),
+        api.diffStat(cwd, file, scope)
       ]);
-      const headOk = headResult.ok && headResult.value.ok;
+      if (token !== loadSeq.current) return;
+      const hostAdded = statResult.ok && statResult.value.ok ? statResult.value.added : null;
+      const hostRemoved = statResult.ok && statResult.value.ok ? statResult.value.removed : null;
+      const nextHostStat = hostAdded !== null && hostAdded !== void 0 && hostRemoved !== null && hostRemoved !== void 0 ? { added: hostAdded, removed: hostRemoved } : null;
+      setHostStat((prev) => {
+        if (prev === null || nextHostStat === null) return prev === nextHostStat ? prev : nextHostStat;
+        return prev.added === nextHostStat.added && prev.removed === nextHostStat.removed ? prev : nextHostStat;
+      });
+      const headOk = headResult !== null && headResult.ok && headResult.value.ok;
       setHead(headOk ? headResult.value.output : "");
-      setIsNew(!headOk);
-      if (workResult.ok && workResult.value.ok) {
-        const value = workResult.value;
-        setWorking(value.text);
-        setBinary(value.binary);
-        setMissing(value.missing === true);
+      const indexOk = indexResult !== null && indexResult.ok && indexResult.value.ok;
+      const indexText = indexOk ? indexResult.value.output : "";
+      setIndex(indexText);
+      setNotInIndex(indexResult !== null && !indexOk);
+      setIsNew(scope === "unstaged" ? !indexOk : !headOk);
+      if (workResult !== null) {
+        if (workResult.ok && workResult.value.ok) {
+          const value = workResult.value;
+          setWorking(value.text);
+          setBaseline(value.text);
+          setBinary(value.binary || indexText.includes("\0"));
+          setMissing(value.missing === true);
+        } else {
+          setWorking("");
+          setBaseline("");
+          setError(workResult.ok ? tError(workResult.value.error?.code, workResult.value.error?.message ?? t("diff.loadFailed")) : tError(workResult.error.code, workResult.error.message));
+        }
       } else {
-        setWorking("");
-        setError(workResult.ok ? tError(workResult.value.error?.code, workResult.value.error?.message ?? t("diff.loadFailed")) : tError(workResult.error.code, workResult.error.message));
+        setBinary(indexText.includes("\0"));
+        setMissing(false);
       }
       if (statusResult.ok) {
         const entry = statusResult.value.entries.find((candidate) => candidate.path === file);
@@ -5948,19 +6093,27 @@ function GitDiffView(props) {
         setStatusCode(void 0);
       }
     } finally {
-      setLoading(false);
+      if (token === loadSeq.current) {
+        setLoading(false);
+        lastLoadRef.current = { key: dedupKey, at: Date.now() };
+      }
     }
-  }, [api, cwd, file]);
+  }, [api, cwd, file, scope]);
   (0, import_react11.useEffect)(() => {
     void load();
   }, [load]);
-  (0, import_react11.useEffect)(() => {
-    setBaseline(working);
-  }, [loading]);
-  const rows = (0, import_react11.useMemo)(() => diffRows(head, working), [head, working]);
-  const stat = (0, import_react11.useMemo)(() => diffStat(rows), [rows]);
-  const conflicts = (0, import_react11.useMemo)(() => parseConflicts(working).blocks, [working]);
-  const dirty = working !== baseline;
+  const sources = (0, import_react11.useMemo)(
+    () => resolveScopeSources({ scope, head, index, working, statusCode }),
+    [scope, head, index, working, statusCode]
+  );
+  const rows = (0, import_react11.useMemo)(() => diffRows(sources.left, sources.right), [sources]);
+  const localStat = (0, import_react11.useMemo)(() => diffStat(rows), [rows]);
+  const stat = hostStat ?? localStat;
+  const conflicts = (0, import_react11.useMemo)(
+    () => sources.editable ? parseConflicts(sources.right).blocks : [],
+    [sources]
+  );
+  const dirty = sources.editable && working !== baseline;
   const display = (0, import_react11.useMemo)(
     () => buildDiffDisplay(rows, expanded, !collapse),
     [rows, collapse, expanded]
@@ -5968,6 +6121,9 @@ function GitDiffView(props) {
   (0, import_react11.useEffect)(() => {
     if (conflicts.length > 0) setMode("conflict");
   }, [conflicts.length]);
+  (0, import_react11.useEffect)(() => {
+    if (!sources.editable && (mode === "edit" || mode === "conflict")) setMode("split");
+  }, [sources.editable, mode]);
   const save = (0, import_react11.useCallback)(async () => {
     if (busy) return;
     setBusy(true);
@@ -5985,26 +6141,26 @@ function GitDiffView(props) {
       setBusy(false);
     }
   }, [api, busy, cwd, file, load, working]);
-  const staged = statusCode !== void 0 && statusCode[0] !== " " && statusCode[0] !== "?";
+  const toggle = sources.toggle;
   const stage = (0, import_react11.useCallback)(async () => {
     if (busy) return;
     setBusy(true);
     setNote(null);
     try {
-      const result = staged ? await api.unstageFile(cwd, file) : await api.stageFile(cwd, file);
+      const result = toggle === "unstage" ? await api.unstageFile(cwd, file) : await api.stageFile(cwd, file);
       if (result.ok && result.value.ok) {
-        setNote({ text: t(staged ? "diff.unstaged" : "diff.staged"), kind: "ok" });
+        setNote({ text: t(toggle === "unstage" ? "diff.unstaged" : "diff.staged"), kind: "ok" });
         await load();
       } else {
         setNote({
-          text: result.ok ? tError(result.value.error?.code, result.value.error?.message ?? t(staged ? "diff.unstageFailed" : "diff.stageFailed")) : tError(result.error.code, result.error.message),
+          text: result.ok ? tError(result.value.error?.code, result.value.error?.message ?? t(toggle === "unstage" ? "diff.unstageFailed" : "diff.stageFailed")) : tError(result.error.code, result.error.message),
           kind: "err"
         });
       }
     } finally {
       setBusy(false);
     }
-  }, [api, busy, cwd, file, staged, load, statusCode]);
+  }, [api, busy, cwd, file, toggle, load]);
   const color = status === void 0 ? void 0 : STATUS_COLORS[status];
   const name = basenameOf(file);
   return (0, import_react11.createElement)(
@@ -6024,7 +6180,15 @@ function GitDiffView(props) {
           style: { color, borderColor: `${color}66`, background: `${color}1f` },
           title: t("diff.gitStatus", { status })
         }, status),
-        isNew && (0, import_react11.createElement)("span", { className: "dsh-gd-tag", title: t("diff.notInHead") }, t("diff.tagNew")),
+        // 作用域徽标：只在与默认总览不同的入口显示，说明当前比的是哪两份内容。
+        scope !== DEFAULT_DIFF_SCOPE && (0, import_react11.createElement)("span", {
+          className: "dsh-gd-tag",
+          title: t(scope === "staged" ? "diff.scope.stagedHint" : "diff.scope.unstagedHint")
+        }, t(scope === "staged" ? "diff.scope.staged" : "diff.scope.unstaged")),
+        isNew && (0, import_react11.createElement)("span", {
+          className: "dsh-gd-tag",
+          title: t(scope === "unstaged" ? "diff.notInIndexHint" : "diff.notInHead")
+        }, t(scope === "unstaged" ? "diff.notInIndex" : "diff.tagNew")),
         (0, import_react11.createElement)("span", { className: "dsh-gd-path", title: file }, file),
         (0, import_react11.createElement)(
           "span",
@@ -6043,7 +6207,8 @@ function GitDiffView(props) {
           { className: "dsh-gd-seg", role: "group", "aria-label": t("diff.viewSwitch") },
           iconButton("dsh-gd-split", t("diff.split"), mode === "split", () => setMode("split"), "split"),
           iconButton("dsh-gd-unified", t("diff.unified"), mode === "unified", () => setMode("unified"), "unified"),
-          iconButton("dsh-gd-edit", t("diff.edit"), mode === "edit", () => setMode("edit"), "edit"),
+          // 已暂存视图的右栏是 index 内容，编辑并写回工作区语义错误，直接不提供。
+          sources.editable && iconButton("dsh-gd-edit", t("diff.edit"), mode === "edit", () => setMode("edit"), "edit"),
           conflicts.length > 0 && iconButton(
             "dsh-gd-conflict",
             t("diff.resolveConflicts", { count: String(conflicts.length) }),
@@ -6086,11 +6251,11 @@ function GitDiffView(props) {
           (0, import_react11.createElement)("button", {
             type: "button",
             className: "dsh-gd-btn",
-            title: staged ? t("diff.unstageFile") : t("diff.stageFile"),
+            title: toggle === "unstage" ? t("diff.unstageFile") : t("diff.stageFile"),
             disabled: busy,
             onClick: () => void stage()
-          }, glyph(staged ? "undo" : "stage"), (0, import_react11.createElement)("span", null, staged ? t("diff.unstage") : t("diff.stage"))),
-          (0, import_react11.createElement)("button", {
+          }, glyph(toggle === "unstage" ? "undo" : "stage"), (0, import_react11.createElement)("span", null, toggle === "unstage" ? t("diff.unstage") : t("diff.stage"))),
+          sources.editable && (0, import_react11.createElement)("button", {
             type: "button",
             "data-gd-btn": "save",
             className: `dsh-gd-btn${dirty ? " primary dirty" : " synced"}`,
@@ -6113,7 +6278,8 @@ function GitDiffView(props) {
     (0, import_react11.createElement)(
       "div",
       { className: "dsh-gd-body", ref: scrollRef },
-      loading ? (0, import_react11.createElement)("div", { className: "dsh-gd-empty" }, t("diff.loading")) : mode === "conflict" ? renderConflicts(conflicts, working, setWorking, setNote) : mode === "edit" ? (0, import_react11.createElement)("textarea", {
+      // 静默刷新：已有内容时即使正在加载也不遮住正文，避免周期性刷新时整块闪一下。
+      loading && rows.length === 0 ? (0, import_react11.createElement)("div", { className: "dsh-gd-empty" }, t("diff.loading")) : rows.length === 0 ? (0, import_react11.createElement)("div", { className: "dsh-gd-empty" }, t("diff.emptyScope")) : mode === "conflict" ? renderConflicts(conflicts, working, setWorking, setNote) : mode === "edit" ? (0, import_react11.createElement)("textarea", {
         className: "dsh-gd-editor",
         style: { fontSize: `${fontSize}px`, whiteSpace: wrap ? "pre-wrap" : "pre" },
         spellCheck: false,
@@ -6391,7 +6557,7 @@ var STYLE3 = `
 .dsh-gd { --gd-bg:var(--dsw-alias-bg-base, #ffffff); --gd-fg:var(--dsw-alias-label-primary, #24292f);
   --gd-muted:var(--dsw-alias-label-tertiary, #6e7781); --gd-border:var(--dsw-alias-border-l3, rgba(128,128,128,0.25));
   --gd-add:#1a7f37; --gd-add-bg:rgba(46,160,67,0.12); --gd-del:#cf222e; --gd-del-bg:rgba(207,34,46,0.10);
-  display:flex; flex-direction:column; height:100%; min-height:0; color:var(--gd-fg); background:var(--gd-bg); }
+  display:flex; flex-direction:column; height:100%; min-height:0; color:var(--gd-fg); background:var(--gd-bg); contain:layout paint; }
 [data-ds-dark-theme] .dsh-gd { --gd-bg:var(--dsw-alias-bg-base, #1f2328); --gd-fg:var(--dsw-alias-label-primary, #d1d9e0);
   --gd-muted:#9198a1; --gd-border:rgba(255,255,255,0.14); --gd-add:#3fb950; --gd-add-bg:rgba(63,185,80,0.15);
   --gd-del:#f85149; --gd-del-bg:rgba(248,81,73,0.15); }
@@ -6457,9 +6623,9 @@ var STYLE3 = `
 .dsh-gd-note.err { color:var(--gd-del); border-color:color-mix(in srgb, var(--gd-del) 40%, transparent);
   background:color-mix(in srgb, var(--gd-del) 10%, transparent); }
 .dsh-gd-body { flex:1 1 auto; min-height:0; display:flex; }
-.dsh-gd-scroll { flex:1 1 auto; min-height:0; overflow:auto; }
+.dsh-gd-scroll { flex:1 1 auto; min-height:0; overflow:auto; scrollbar-gutter: stable; }
 .dsh-gd-rows { min-width:100%; font-family:ui-monospace, monospace; line-height:1.55; }
-.dsh-gd-row { display:flex; align-items:stretch; content-visibility:auto; contain-intrinsic-size:auto 19px; }
+.dsh-gd-row { display:flex; align-items:stretch; }
 .dsh-gd-cell { flex:1 1 50%; min-width:0; display:flex; gap:6px; padding:0 6px 0 0; }
 .dsh-gd-cell.left { border-right:1px solid var(--gd-border); }
 .dsh-gd-num { flex:0 0 auto; width:3.2em; text-align:right; color:var(--gd-muted); user-select:none; padding-right:4px; }
@@ -6513,6 +6679,7 @@ var WorkingChangesView = (0, import_react12.memo)(function WorkingChangesView2(p
   const t2 = useT();
   const [api] = (0, import_react12.useState)(() => props.api ?? new GitPanelApi());
   const selected = useChangesFile(props.sessionId);
+  const scope = useChangesScope(props.sessionId);
   const [files, setFiles] = (0, import_react12.useState)([]);
   const [loading, setLoading] = (0, import_react12.useState)(true);
   const [error, setError] = (0, import_react12.useState)(null);
@@ -6538,7 +6705,7 @@ var WorkingChangesView = (0, import_react12.memo)(function WorkingChangesView2(p
     setError(null);
     const stagedStats = statusResult.ok ? statusResult.value.stagedStats ?? {} : {};
     const unstagedStats = statusResult.ok ? statusResult.value.unstagedStats ?? {} : {};
-    setFiles(result.value.entries.map((entry) => {
+    const nextFiles = result.value.entries.map((entry) => {
       const stat = stagedStats[entry.path] ?? unstagedStats[entry.path];
       return {
         path: entry.path,
@@ -6546,7 +6713,17 @@ var WorkingChangesView = (0, import_react12.memo)(function WorkingChangesView2(p
         added: stat?.insertions ?? 0,
         deleted: stat?.deletions ?? 0
       };
-    }));
+    });
+    setFiles((prev) => {
+      if (prev.length !== nextFiles.length) return nextFiles;
+      for (let i = 0; i < nextFiles.length; i += 1) {
+        const a = prev[i];
+        const b = nextFiles[i];
+        if (a === void 0 || b === void 0) return nextFiles;
+        if (a.path !== b.path || a.status !== b.status || a.added !== b.added || a.deleted !== b.deleted) return nextFiles;
+      }
+      return prev;
+    });
   }, [api, cwd, props.sessionId]);
   (0, import_react12.useEffect)(() => {
     void load();
@@ -6556,10 +6733,10 @@ var WorkingChangesView = (0, import_react12.memo)(function WorkingChangesView2(p
     return files[0]?.path ?? null;
   }, [selected, files]);
   (0, import_react12.useEffect)(() => {
-    if (selected === null && current !== null) reviewStore.setChangesFile(props.sessionId, current);
+    if (selected === null && current !== null) reviewStore.setChangesFile(props.sessionId, current, "worktree");
   }, [selected, current, props.sessionId]);
   const onSelectFile = (0, import_react12.useCallback)((file) => {
-    reviewStore.setChangesFile(props.sessionId, file.path);
+    reviewStore.setChangesFile(props.sessionId, file.path, "worktree");
   }, [props.sessionId]);
   const handleMouseDown = (0, import_react12.useCallback)((event) => {
     event.preventDefault();
@@ -6622,7 +6799,7 @@ var WorkingChangesView = (0, import_react12.memo)(function WorkingChangesView2(p
           title: t2("review.treeWidth")
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", overflow: "hidden" }, children: current !== null && props.sessionId !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(WorkingDiff, { api, sessions: props.sessions, sessionId: props.sessionId, file: current }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "dsh-review-wt-empty", children: /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { style: { fontSize: 12.5 }, children: t2("review.pickFile") }) }) })
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", overflow: "hidden" }, children: current !== null && props.sessionId !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(WorkingDiff, { api, sessions: props.sessions, sessionId: props.sessionId, file: current, scope }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "dsh-review-wt-empty", children: /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { style: { fontSize: 12.5 }, children: t2("review.pickFile") }) }) })
     ] })
   ] });
 });
@@ -6632,9 +6809,9 @@ var WorkingDiff = (0, import_react12.memo)(function WorkingDiff2(props) {
     {
       api: props.api,
       sessions: props.sessions,
-      resourceAddress: addressOf(props.sessionId, props.file)
+      resourceAddress: addressOf(props.sessionId, props.file, props.scope)
     },
-    props.file
+    `${props.file}:${props.scope}`
   );
 });
 

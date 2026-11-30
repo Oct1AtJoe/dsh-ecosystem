@@ -3,7 +3,8 @@
 # （本地裸远程仓库 + 分叉分支）并运行 scripts/test-host.ts。
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BASE=/tmp/gitpanel-test
+# 允许外部指定临时目录：Windows 上 bash 的 /tmp 与 Node 的 /tmp 解析不一致。
+BASE="${GITPANEL_TEST_BASE:-/tmp/gitpanel-test}"
 
 rm -rf "$BASE" && mkdir -p "$BASE/remote.git"
 git init --bare -q "$BASE/remote.git"
@@ -30,6 +31,7 @@ echo d > d.txt && git add . && git commit -qm "feat: remote ahead commit"
 git push -q origin main
 
 cd "$ROOT"
-npx esbuild scripts/test-host.ts --bundle --format=cjs --platform=node \
-  --target=node20 --external:@deepseek-ai/* --outfile=/tmp/test-host.cjs >/dev/null
-node /tmp/test-host.cjs
+# Node >= 22.18 自带 TypeScript 类型剥离，可直接跑 .ts；不再依赖 esbuild/npx。
+# --experimental-transform-types 用于 parameter properties（strip-only 不支持）。
+GITPANEL_TEST_REPO="$BASE/work" GITPANEL_TEST_NON_REPO="$BASE" \
+  node --experimental-transform-types scripts/test-host.ts

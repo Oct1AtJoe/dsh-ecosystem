@@ -4,6 +4,7 @@
  */
 
 import { useSyncExternalStore } from 'react'
+import { DEFAULT_DIFF_SCOPE, type DiffScope } from '../diff-scope.ts'
 import { t } from '../i18n.ts'
 
 export interface ReviewCommitTarget {
@@ -19,10 +20,13 @@ class ReviewStore {
   /** 纯内存存储：按会话隔离目标提交，不写入 localStorage/sessionStorage */
   private targetsBySession = new Map<string, ReviewCommitTarget>()
   /**
-   * 按会话隔离的「工作区变更」选中文件（工作区相对路径）。
+   * 按会话隔离的「工作区变更」选中项：文件（工作区相对路径）+ diff 作用域。
    * 与提交审查共用同一个中间 Tab：有提交目标时看提交，否则看工作区。
+   *
+   * 作用域必须和文件一起存：同一个文件可能同时出现在「已暂存的更改」与「更改」
+   * 两组里，只记路径会让两个入口打开同一份全量 diff（本次修复的 bug）。
    */
-  private changesBySession = new Map<string, string>()
+  private changesBySession = new Map<string, { file: string; scope: DiffScope }>()
   private listeners = new Set<() => void>()
 
   getTarget(sessionId?: string): ReviewCommitTarget | null {
@@ -47,7 +51,13 @@ class ReviewStore {
   /** 读取当前会话选中的工作区变更文件。 */
   getChangesFile(sessionId?: string): string | null {
     if (!sessionId) return null
-    return this.changesBySession.get(sessionId) ?? null
+    return this.changesBySession.get(sessionId)?.file ?? null
+  }
+
+  /** 读取当前会话选中文件的 diff 作用域（无选中时为默认作用域）。 */
+  getChangesScope(sessionId?: string): DiffScope {
+    if (!sessionId) return DEFAULT_DIFF_SCOPE
+    return this.changesBySession.get(sessionId)?.scope ?? DEFAULT_DIFF_SCOPE
   }
 
   /**
@@ -62,13 +72,18 @@ class ReviewStore {
     }
   }
 
-  /** 设定当前会话选中的工作区变更文件（传 undefined 表示未选中）。 */
-  setChangesFile(sessionId: string | undefined, file: string | undefined): void {
+  /** 设定当前会话选中的工作区变更文件与作用域（传 undefined 表示未选中）。 */
+  setChangesFile(sessionId: string | undefined, file: string | undefined, scope: DiffScope = DEFAULT_DIFF_SCOPE): void {
     if (!sessionId) return
-    const next = file === undefined || file === '' ? undefined : file
-    if ((this.changesBySession.get(sessionId)) === next) return
-    if (next === undefined) this.changesBySession.delete(sessionId)
-    else this.changesBySession.set(sessionId, next)
+    const next = file === undefined || file === '' ? undefined : { file, scope }
+    const held = this.changesBySession.get(sessionId)
+    if (next === undefined) {
+      if (held === undefined) return
+      this.changesBySession.delete(sessionId)
+    } else {
+      if (held !== undefined && held.file === next.file && held.scope === next.scope) return
+      this.changesBySession.set(sessionId, next)
+    }
     this.notify()
   }
 
@@ -78,10 +93,10 @@ class ReviewStore {
    * @param sessionId - 会话 id。
    * @param file - 工作区相对路径。
    */
-  selectChangesFileAndActivate(sessionId: string | undefined, file: string): void {
+  selectChangesFileAndActivate(sessionId: string | undefined, file: string, scope: DiffScope = DEFAULT_DIFF_SCOPE): void {
     if (!sessionId || !file) return
     this.targetsBySession.delete(sessionId)
-    this.changesBySession.set(sessionId, file)
+    this.changesBySession.set(sessionId, { file, scope })
     this.notify()
     this.activateTab()
   }
@@ -143,6 +158,14 @@ export function useChangesFile(sessionId?: string): string | null {
   return useSyncExternalStore(
     (cb) => reviewStore.subscribe(cb),
     () => reviewStore.getChangesFile(sessionId),
+  )
+}
+
+/** React Hook：响应式获取当前会话选中文件的 diff 作用域。 */
+export function useChangesScope(sessionId?: string): DiffScope {
+  return useSyncExternalStore(
+    (cb) => reviewStore.subscribe(cb),
+    () => reviewStore.getChangesScope(sessionId),
   )
 }
 

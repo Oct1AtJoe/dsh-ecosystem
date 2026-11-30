@@ -238,7 +238,18 @@ function route(service: GitService, ctx: Context) {
         case '/git-panel/diff': {
           const file = field(payload, 'file')
           if (file === null) { json(res, { ok: false, error: BAD_REQUEST }, 400); return }
-          const value = await service.diffFile(root, file)
+          const rawScope = (payload as any)?.scope
+          const scope = rawScope === 'staged' || rawScope === 'unstaged' ? rawScope : 'worktree'
+          const value = await service.diffFile(root, file, scope)
+          json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST })
+          return
+        }
+        case '/git-panel/diff-stat': {
+          const file = field(payload, 'file')
+          if (file === null) { json(res, { ok: false, error: BAD_REQUEST }, 400); return }
+          const rawScope = (payload as any)?.scope
+          const scope = rawScope === 'staged' || rawScope === 'unstaged' ? rawScope : 'worktree'
+          const value = await service.diffStatOf(root, file, scope)
           json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST })
           return
         }
@@ -246,6 +257,13 @@ function route(service: GitService, ctx: Context) {
           const file = field(payload, 'file')
           if (file === null) { json(res, { ok: false, error: BAD_REQUEST }, 400); return }
           const value = await service.showHead(root, file)
+          json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST })
+          return
+        }
+        case '/git-panel/show-index': {
+          const file = field(payload, 'file')
+          if (file === null) { json(res, { ok: false, error: BAD_REQUEST }, 400); return }
+          const value = await service.showIndex(root, file)
           json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST })
           return
         }

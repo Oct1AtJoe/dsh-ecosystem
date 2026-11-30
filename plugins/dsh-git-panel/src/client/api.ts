@@ -1,5 +1,5 @@
 /** /git-panel 路由的类型化传输层。 */
-import type { BranchesView, CommitDetail, CommitFileDiffResult, FileStatusView, GraphView, OpResult, WorkspaceFileRead } from '../core/types.ts'
+import type { BranchesView, CommitDetail, CommitFileDiffResult, DiffScope, FileStatusView, GraphView, OpResult, WorkspaceFileRead } from '../core/types.ts'
 
 export interface GitError {
   code: string
@@ -101,12 +101,25 @@ export class GitPanelApi {
     }>('/git-panel/status', { path })
   }
 
-  diffFile(path: string, file: string) {
-    return post<OpResult>('/git-panel/diff', { path, file })
+  diffFile(path: string, file: string, scope: DiffScope = 'worktree') {
+    return post<OpResult>('/git-panel/diff', { path, file, scope })
+  }
+
+  /** 单个文件在指定作用域下的增删行数（git numstat），让中间区头部与右侧面板同源。 */
+  diffStat(path: string, file: string, scope: DiffScope = 'worktree') {
+    return post<{ ok: boolean; added?: number | null; removed?: number | null; error?: { code: string; message: string } }>(
+      '/git-panel/diff-stat',
+      { path, file, scope },
+    )
   }
 
   showHead(path: string, file: string) {
     return post<OpResult>('/git-panel/show-head', { path, file })
+  }
+
+  /** 暂存区（index）中该文件的内容；不在 index 时宿主返回 `not-in-index`。 */
+  showIndex(path: string, file: string) {
+    return post<OpResult>('/git-panel/show-index', { path, file })
   }
 
   saveFile(path: string, file: string, content: string) {

@@ -18,6 +18,7 @@ import { GitPanelApi } from './api.ts'
 import { t, tError, useT } from './i18n.ts'
 import { icon, type IconName } from './icons.tsx'
 import { diffRows, diffStat, type DiffRow } from './diff.ts'
+import { DEFAULT_DIFF_SCOPE, needsHead, needsIndex, resolveScopeSources, rightIsWorking } from './diff-scope.ts'
 import { basenameOf, parseFileAddress } from './refs.ts'
 import { STATUS_COLORS, statusLetter } from './git-status.ts'
 import { buildDiffDisplay, DiffTable, DIFF_CONTEXT_LINES } from './review/DiffTable.tsx'
@@ -177,18 +178,26 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
   const parsed = useMemo(() => parseFileAddress(address), [address])
   const sessionId = parsed?.sessionId ?? ''
   const file = parsed?.path ?? ''
+  /** diff 作用域：地址 `?stage=` 决定看 HEAD↔工作区 / HEAD↔暂存区 / 暂存区↔工作区。 */
+  const scope = parsed?.scope ?? DEFAULT_DIFF_SCOPE
   const [api] = useState<GitPanelApi>(() => props.api ?? new GitPanelApi())
   const [cwd, setCwd] = useState<string>(() => readCwd(props.sessions, sessionId))
 
   const [head, setHead] = useState('')
+  /** 暂存区（index）内容：`staged` / `unstaged` 作用域的左/右栏来源。 */
+  const [index, setIndex] = useState('')
   const [working, setWorking] = useState('')
   const [baseline, setBaseline] = useState('')
   const [status, setStatus] = useState<string | undefined>(undefined)
   /** porcelain 原始两字符状态码（' M' / 'M ' / 'MM' …）：暂存判定必须看 X 位，不能看折叠后的字母。 */
   const [statusCode, setStatusCode] = useState<string | undefined>(undefined)
+  /** `unstaged` 作用域下「暂存区里没有这个文件」（未跟踪 / 已暂存删除）。 */
+  const [notInIndex, setNotInIndex] = useState(false)
   const [isNew, setIsNew] = useState(false)
   const [missing, setMissing] = useState(false)
   const [binary, setBinary] = useState(false)
+  /** 宿主 git numstat 的增删行数：与右侧面板同源；null 表示取不到，回落本地 LCS 统计。 */
+  const [hostStat, setHostStat] = useState<{ added: number; removed: number } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [mode, setMode] = useState<Mode>('split')
@@ -199,37 +208,85 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
   const [note, setNote] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null)
   const [fontSize, setFontSize] = useState(12)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  /** 取数序号：快速切换文件/作用域时，只允许最后一次结果落地。 */
+  const loadSeq = useRef(0)
+  /** 上一次有效的 cwd：sessions 快照瞬时缺失时不回退成空串，避免反复重载。 */
+  const lastGoodCwdRef = useRef('')
+  /** 最近一次成功加载的 key 与时间：短时同参重复触发直接跳过。 */
+  const lastLoadRef = useRef<{ key: string; at: number }>({ key: '', at: 0 })
 
-  // 会话 cwd 跟随切换。
+  // 会话 cwd 跟随切换。值真的变化才 setCwd；快照瞬时为空时沿用上次有效值，防止抖动引发重载。
   useEffect(() => {
     if (!props.sessions) return undefined
-    const update = (): void => setCwd(readCwd(props.sessions, sessionId))
+    const update = (): void => {
+      const next = readCwd(props.sessions, sessionId)
+      if (next !== '') lastGoodCwdRef.current = next
+      const resolved = next !== '' ? next : lastGoodCwdRef.current
+      setCwd((prev) => (prev === resolved ? prev : resolved))
+    }
     update()
     return props.sessions.list.subscribe(update)
   }, [props.sessions, sessionId])
 
-  /** 拉取三份数据：HEAD 版本、工作区内容、状态字母。 */
+  /**
+   * 按作用域拉取需要的数据。
+   *
+   * 只请求该作用域真正用得到的版本：`worktree` 要 HEAD + 工作区；`staged` 要
+   * HEAD + 暂存区；`unstaged` 要暂存区 + 工作区（不碰 HEAD，省一次 git 进程）。
+   */
   const load = useCallback(async (): Promise<void> => {
     if (cwd === '' || file === '') return
+    // 同 file|scope|cwd 在 800ms 内重复触发时跳过，挡住 sessions 快照抖动引起的取数风暴。
+    const dedupKey = `${file}|${scope}|${cwd}`
+    if (lastLoadRef.current.key === dedupKey && Date.now() - lastLoadRef.current.at < 800) return
+    const token = loadSeq.current + 1
+    loadSeq.current = token
     setLoading(true)
     setError(null)
     try {
-      const [headResult, workResult, statusResult] = await Promise.all([
-        api.showHead(cwd, file),
-        api.readFile(cwd, file),
+      const [headResult, indexResult, workResult, statusResult, statResult] = await Promise.all([
+        needsHead(scope) ? api.showHead(cwd, file) : Promise.resolve(null),
+        needsIndex(scope) ? api.showIndex(cwd, file) : Promise.resolve(null),
+        rightIsWorking(scope) ? api.readFile(cwd, file) : Promise.resolve(null),
         api.fileStatus(cwd),
+        api.diffStat(cwd, file, scope),
       ])
-      const headOk = headResult.ok && headResult.value.ok
+      // 快速切换作用域时旧请求可能后到：只让最后一次结果落地。
+      if (token !== loadSeq.current) return
+      const hostAdded = statResult.ok && statResult.value.ok ? statResult.value.added : null
+      const hostRemoved = statResult.ok && statResult.value.ok ? statResult.value.removed : null
+      // 值比较后再写：每次 load 都写入新对象会让子树每轮重渲染（表格重建、滚动复位 → 闪烁）。
+      const nextHostStat = hostAdded !== null && hostAdded !== undefined && hostRemoved !== null && hostRemoved !== undefined
+        ? { added: hostAdded, removed: hostRemoved }
+        : null
+      setHostStat((prev) => {
+        if (prev === null || nextHostStat === null) return prev === nextHostStat ? prev : nextHostStat
+        return prev.added === nextHostStat.added && prev.removed === nextHostStat.removed ? prev : nextHostStat
+      })
+      const headOk = headResult !== null && headResult.ok && headResult.value.ok
       setHead(headOk ? headResult.value.output : '')
-      setIsNew(!headOk)
-      if (workResult.ok && workResult.value.ok) {
-        const value = workResult.value
-        setWorking(value.text)
-        setBinary(value.binary)
-        setMissing(value.missing === true)
+      const indexOk = indexResult !== null && indexResult.ok && indexResult.value.ok
+      const indexText = indexOk ? indexResult.value.output : ''
+      setIndex(indexText)
+      // `not-in-index` 是「暂存区里没有这个文件」，不是错误：按空内容参与对比。
+      setNotInIndex(indexResult !== null && !indexOk)
+      setIsNew(scope === 'unstaged' ? !indexOk : !headOk)
+      if (workResult !== null) {
+        if (workResult.ok && workResult.value.ok) {
+          const value = workResult.value
+          setWorking(value.text)
+          setBaseline(value.text)
+          setBinary(value.binary || indexText.includes('\u0000'))
+          setMissing(value.missing === true)
+        } else {
+          setWorking('')
+          setBaseline('')
+          setError(workResult.ok ? tError(workResult.value.error?.code, workResult.value.error?.message ?? t('diff.loadFailed')) : tError(workResult.error.code, workResult.error.message))
+        }
       } else {
-        setWorking('')
-        setError(workResult.ok ? tError(workResult.value.error?.code, workResult.value.error?.message ?? t('diff.loadFailed')) : tError(workResult.error.code, workResult.error.message))
+        // 右栏不是工作区：没有「文件不存在」语义，只按 index 文本判断二进制。
+        setBinary(indexText.includes('\u0000'))
+        setMissing(false)
       }
       if (statusResult.ok) {
         const entry = statusResult.value.entries.find((candidate) => candidate.path === file)
@@ -242,24 +299,32 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
         setStatusCode(undefined)
       }
     } finally {
-      setLoading(false)
+      if (token === loadSeq.current) {
+        setLoading(false)
+        lastLoadRef.current = { key: dedupKey, at: Date.now() }
+      }
     }
-  }, [api, cwd, file])
+  }, [api, cwd, file, scope])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  // 基线 = 上次保存/加载时的内容，用来判断是否有未保存编辑。
-  useEffect(() => {
-    setBaseline(working)
-    // 仅在重新加载后同步基线：working 变化由编辑产生时不重置。
-  }, [loading])
-
-  const rows = useMemo(() => diffRows(head, working), [head, working])
-  const stat = useMemo(() => diffStat(rows), [rows])
-  const conflicts = useMemo(() => parseConflicts(working).blocks, [working])
-  const dirty = working !== baseline
+  /** 当前作用域的左/右取数、可编辑性与暂存按钮语义。 */
+  const sources = useMemo(
+    () => resolveScopeSources({ scope, head, index, working, statusCode }),
+    [scope, head, index, working, statusCode],
+  )
+  const rows = useMemo(() => diffRows(sources.left, sources.right), [sources])
+  // 统计优先用宿主 git numstat（与右侧面板同源），取不到时回落本地 LCS 统计。
+  const localStat = useMemo(() => diffStat(rows), [rows])
+  const stat = hostStat ?? localStat
+  // 冲突标记只可能出现在工作区内容里；`staged` 作用域的右栏是 index，不解析。
+  const conflicts = useMemo(
+    () => (sources.editable ? parseConflicts(sources.right).blocks : []),
+    [sources],
+  )
+  const dirty = sources.editable && working !== baseline
   const display = useMemo(
     () => buildDiffDisplay(rows, expanded, !collapse),
     [rows, collapse, expanded],
@@ -269,6 +334,11 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
   useEffect(() => {
     if (conflicts.length > 0) setMode('conflict')
   }, [conflicts.length])
+
+  // 切到不可编辑的作用域（已暂存）时，编辑/冲突面板必须退回对比视图。
+  useEffect(() => {
+    if (!sources.editable && (mode === 'edit' || mode === 'conflict')) setMode('split')
+  }, [sources.editable, mode])
 
   const save = useCallback(async (): Promise<void> => {
     if (busy) return
@@ -297,23 +367,23 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
    * 判定必须看 porcelain 的 X 位（暂存区相对 HEAD），不能看折叠后的展示字母：
    * 'M ' 和 ' M' 都折叠成 'M'，用字母判定会把已暂存文件永远判成未暂存。
    */
-  const staged = statusCode !== undefined
-    && statusCode[0] !== ' '
-    && statusCode[0] !== '?'
+  // 按钮语义由作用域决定：已暂存视图只能取消暂存，未暂存视图只能暂存；
+  // 工作区总览才回落到 porcelain 的 X 位判定（'M ' 已暂存 / ' M' 仅工作区改动）。
+  const toggle = sources.toggle
   const stage = useCallback(async (): Promise<void> => {
     if (busy) return
     setBusy(true)
     setNote(null)
     try {
-      const result = staged ? await api.unstageFile(cwd, file) : await api.stageFile(cwd, file)
+      const result = toggle === 'unstage' ? await api.unstageFile(cwd, file) : await api.stageFile(cwd, file)
       if (result.ok && result.value.ok) {
-        setNote({ text: t(staged ? 'diff.unstaged' : 'diff.staged'), kind: 'ok' })
+        setNote({ text: t(toggle === 'unstage' ? 'diff.unstaged' : 'diff.staged'), kind: 'ok' })
         // 立刻按最新状态刷新按钮语义，不必等下一次轮询。
         await load()
       } else {
         setNote({
           text: result.ok
-            ? tError(result.value.error?.code, result.value.error?.message ?? t(staged ? 'diff.unstageFailed' : 'diff.stageFailed'))
+            ? tError(result.value.error?.code, result.value.error?.message ?? t(toggle === 'unstage' ? 'diff.unstageFailed' : 'diff.stageFailed'))
             : tError(result.error.code, result.error.message),
           kind: 'err',
         })
@@ -321,7 +391,7 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
     } finally {
       setBusy(false)
     }
-  }, [api, busy, cwd, file, staged, load, statusCode])
+  }, [api, busy, cwd, file, toggle, load])
 
   const color = status === undefined ? undefined : STATUS_COLORS[status]
   const name = basenameOf(file)
@@ -337,7 +407,15 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
           style: { color, borderColor: `${color}66`, background: `${color}1f` },
           title: t('diff.gitStatus', { status: status }),
         }, status),
-        isNew && createElement('span', { className: 'dsh-gd-tag', title: t('diff.notInHead') }, t('diff.tagNew')),
+        // 作用域徽标：只在与默认总览不同的入口显示，说明当前比的是哪两份内容。
+        scope !== DEFAULT_DIFF_SCOPE && createElement('span', {
+          className: 'dsh-gd-tag',
+          title: t(scope === 'staged' ? 'diff.scope.stagedHint' : 'diff.scope.unstagedHint'),
+        }, t(scope === 'staged' ? 'diff.scope.staged' : 'diff.scope.unstaged')),
+        isNew && createElement('span', {
+          className: 'dsh-gd-tag',
+          title: t(scope === 'unstaged' ? 'diff.notInIndexHint' : 'diff.notInHead'),
+        }, t(scope === 'unstaged' ? 'diff.notInIndex' : 'diff.tagNew')),
         createElement('span', { className: 'dsh-gd-path', title: file }, file),
         createElement('span', { className: 'dsh-gd-stat' },
           createElement('span', { className: 'dsh-gd-add', title: t('diff.linesAdded', { count: String(stat.added) }) }, `+${stat.added}`),
@@ -350,7 +428,8 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
         createElement('div', { className: 'dsh-gd-seg', role: 'group', 'aria-label': t('diff.viewSwitch') },
           iconButton('dsh-gd-split', t('diff.split'), mode === 'split', () => setMode('split'), 'split'),
           iconButton('dsh-gd-unified', t('diff.unified'), mode === 'unified', () => setMode('unified'), 'unified'),
-          iconButton('dsh-gd-edit', t('diff.edit'), mode === 'edit', () => setMode('edit'), 'edit'),
+          // 已暂存视图的右栏是 index 内容，编辑并写回工作区语义错误，直接不提供。
+          sources.editable && iconButton('dsh-gd-edit', t('diff.edit'), mode === 'edit', () => setMode('edit'), 'edit'),
           conflicts.length > 0 && iconButton(
             'dsh-gd-conflict',
             t('diff.resolveConflicts', { count: String(conflicts.length) }),
@@ -387,11 +466,11 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
           createElement('button', {
             type: 'button',
             className: 'dsh-gd-btn',
-            title: staged ? t('diff.unstageFile') : t('diff.stageFile'),
+            title: toggle === 'unstage' ? t('diff.unstageFile') : t('diff.stageFile'),
             disabled: busy,
             onClick: () => void stage(),
-          }, glyph(staged ? 'undo' : 'stage'), createElement('span', null, staged ? t('diff.unstage') : t('diff.stage'))),
-          createElement('button', {
+          }, glyph(toggle === 'unstage' ? 'undo' : 'stage'), createElement('span', null, toggle === 'unstage' ? t('diff.unstage') : t('diff.stage'))),
+          sources.editable && createElement('button', {
             type: 'button',
             'data-gd-btn': 'save',
             className: `dsh-gd-btn${dirty ? ' primary dirty' : ' synced'}`,
@@ -410,9 +489,12 @@ export function GitDiffView(props: GitDiffViewProps): React.ReactElement {
       note !== null && createElement('span', { className: `dsh-gd-note ${note.kind}` }, note.text),
     ),
     createElement('div', { className: 'dsh-gd-body', ref: scrollRef },
-      loading
+      // 静默刷新：已有内容时即使正在加载也不遮住正文，避免周期性刷新时整块闪一下。
+      loading && rows.length === 0
         ? createElement('div', { className: 'dsh-gd-empty' }, t('diff.loading'))
-        : mode === 'conflict'
+        : rows.length === 0
+          ? createElement('div', { className: 'dsh-gd-empty' }, t('diff.emptyScope'))
+          : mode === 'conflict'
           ? renderConflicts(conflicts, working, setWorking, setNote)
           : mode === 'edit'
             ? createElement('textarea', {
@@ -716,7 +798,7 @@ const STYLE = `
 .dsh-gd { --gd-bg:var(--dsw-alias-bg-base, #ffffff); --gd-fg:var(--dsw-alias-label-primary, #24292f);
   --gd-muted:var(--dsw-alias-label-tertiary, #6e7781); --gd-border:var(--dsw-alias-border-l3, rgba(128,128,128,0.25));
   --gd-add:#1a7f37; --gd-add-bg:rgba(46,160,67,0.12); --gd-del:#cf222e; --gd-del-bg:rgba(207,34,46,0.10);
-  display:flex; flex-direction:column; height:100%; min-height:0; color:var(--gd-fg); background:var(--gd-bg); }
+  display:flex; flex-direction:column; height:100%; min-height:0; color:var(--gd-fg); background:var(--gd-bg); contain:layout paint; }
 [data-ds-dark-theme] .dsh-gd { --gd-bg:var(--dsw-alias-bg-base, #1f2328); --gd-fg:var(--dsw-alias-label-primary, #d1d9e0);
   --gd-muted:#9198a1; --gd-border:rgba(255,255,255,0.14); --gd-add:#3fb950; --gd-add-bg:rgba(63,185,80,0.15);
   --gd-del:#f85149; --gd-del-bg:rgba(248,81,73,0.15); }
@@ -782,9 +864,9 @@ const STYLE = `
 .dsh-gd-note.err { color:var(--gd-del); border-color:color-mix(in srgb, var(--gd-del) 40%, transparent);
   background:color-mix(in srgb, var(--gd-del) 10%, transparent); }
 .dsh-gd-body { flex:1 1 auto; min-height:0; display:flex; }
-.dsh-gd-scroll { flex:1 1 auto; min-height:0; overflow:auto; }
+.dsh-gd-scroll { flex:1 1 auto; min-height:0; overflow:auto; scrollbar-gutter: stable; }
 .dsh-gd-rows { min-width:100%; font-family:ui-monospace, monospace; line-height:1.55; }
-.dsh-gd-row { display:flex; align-items:stretch; content-visibility:auto; contain-intrinsic-size:auto 19px; }
+.dsh-gd-row { display:flex; align-items:stretch; }
 .dsh-gd-cell { flex:1 1 50%; min-width:0; display:flex; gap:6px; padding:0 6px 0 0; }
 .dsh-gd-cell.left { border-right:1px solid var(--gd-border); }
 .dsh-gd-num { flex:0 0 auto; width:3.2em; text-align:right; color:var(--gd-muted); user-select:none; padding-right:4px; }

@@ -26,8 +26,14 @@ interface Op {
   right?: number
 }
 
-/** LCS 动态规划的规模上限（n*m），超过则退化为顺序配对。 */
-const LCS_CELL_CAP = 4_000_000
+/**
+ * LCS 动态规划的规模上限（n*m），超过则退化为顺序配对。
+ *
+ * 32M 格覆盖到约 5650 行 × 5650 行（Uint16 下约 64 MB、约 130 ms）。
+ * 旧值 4M 只够 2000 行：3000+ 行的合并大文件（如 babylonJs/index.ts 4000+ 行）
+ * 会静默退化逐行配对，把重排算成整文件重写，统计从几十行暴涨到几千行。
+ */
+const LCS_CELL_CAP = 32_000_000
 
 /**
  * 拆行：统一换行符。
@@ -146,7 +152,9 @@ function lcsScript(left: string[], right: string[]): Op[] {
   const rows = left.length
   const columns = right.length
   const width = columns + 1
-  const table = new Int32Array((rows + 1) * width)
+  const total = (rows + 1) * width
+  // LCS 值不超过较小一侧的行数；两侧都 ≤ 65535 时用 Uint16 省一半内存。
+  const table = rows <= 65535 && columns <= 65535 ? new Uint16Array(total) : new Int32Array(total)
   for (let i = rows - 1; i >= 0; i -= 1) {
     for (let j = columns - 1; j >= 0; j -= 1) {
       table[i * width + j] = left[i] === right[j]

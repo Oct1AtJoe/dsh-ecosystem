@@ -29,6 +29,15 @@ function main(): void {
   check('canOpen 拒绝非法或非 session 协议地址', canOpenLogic('https://example.com') === false)
   check('canOpen 拒绝非 file 协议地址', canOpenLogic('dsh-resource://other/foo') === false)
 
+  // 1b. 带 diff 作用域的地址：路径解析不受 query 影响，作用域被正确带出。
+  const stagedAddress = 'dsh-resource://file/session/sess-123/src%2Findex.ts?stage=staged'
+  const parsedStaged = parseFileAddress(stagedAddress)
+  check('带 stage=staged 的地址解析出作用域', parsedStaged?.scope === 'staged' && parsedStaged?.path === 'src/index.ts')
+  const parsedUnstaged = parseFileAddress('dsh-resource://file/session/sess-123/src%2Findex.ts?stage=unstaged')
+  check('带 stage=unstaged 的地址解析出作用域', parsedUnstaged?.scope === 'unstaged' && parsedUnstaged?.path === 'src/index.ts')
+  check('旧地址（无 query）回落 worktree', parsedValid?.scope === 'worktree')
+  check('canOpen 放行带作用域的地址', canOpenLogic(stagedAddress) === true)
+
   // 2. 验证切换官方预览时调用的参数结构
   let calledAddress = ''
   let calledOptions: Record<string, unknown> | undefined

@@ -11,7 +11,7 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
-import type { CommitFileItem } from '../../core/types.ts'
+import type { CommitFileItem, DiffScope } from '../../core/types.ts'
 import { GitPanelApi } from '../api.ts'
 import { GitDiffView } from '../GitDiffView.tsx'
 import { statusLetter } from '../git-status.ts'
@@ -19,7 +19,7 @@ import { useT } from '../i18n.ts'
 import { icon } from '../icons.tsx'
 import { addressOf } from '../refs.ts'
 import { CommitFileTree } from './CommitFileTree.tsx'
-import { reviewStore, useChangesFile } from './review-store.ts'
+import { reviewStore, useChangesFile, useChangesScope } from './review-store.ts'
 
 export interface WorkingChangesViewProps {
   sessionId?: string
@@ -47,6 +47,8 @@ export const WorkingChangesView = memo(function WorkingChangesView(props: Workin
   const t = useT()
   const [api] = useState(() => props.api ?? new GitPanelApi())
   const selected = useChangesFile(props.sessionId)
+  // 作用域由 Git 面板的入口决定（已暂存组 / 更改组）；从本 Tab 的文件树点进来是工作区总览。
+  const scope = useChangesScope(props.sessionId)
   const [files, setFiles] = useState<CommitFileItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -81,7 +83,7 @@ export const WorkingChangesView = memo(function WorkingChangesView(props: Workin
     const unstagedStats = statusResult.ok
       ? (statusResult.value as { unstagedStats?: Record<string, { insertions: number; deletions: number }> }).unstagedStats ?? {}
       : {}
-    setFiles(result.value.entries.map((entry) => {
+    const nextFiles = result.value.entries.map((entry) => {
       // 已暂存优先看暂存区统计，否则看工作区；未跟踪文件由宿主补了行数。
       const stat = stagedStats[entry.path] ?? unstagedStats[entry.path]
       return {
@@ -90,7 +92,18 @@ export const WorkingChangesView = memo(function WorkingChangesView(props: Workin
         added: stat?.insertions ?? 0,
         deleted: stat?.deletions ?? 0,
       }
-    }))
+    })
+    // 内容不变时复用旧数组：否则每次刷新都换引用，导致整棵子树重渲染。
+    setFiles((prev) => {
+      if (prev.length !== nextFiles.length) return nextFiles
+      for (let i = 0; i < nextFiles.length; i += 1) {
+        const a = prev[i]
+        const b = nextFiles[i]
+        if (a === undefined || b === undefined) return nextFiles
+        if (a.path !== b.path || a.status !== b.status || a.added !== b.added || a.deleted !== b.deleted) return nextFiles
+      }
+      return prev
+    })
   }, [api, cwd, props.sessionId])
 
   useEffect(() => {
@@ -105,11 +118,11 @@ export const WorkingChangesView = memo(function WorkingChangesView(props: Workin
 
   /** 首次有清单时把默认选中写回 store，保证左树高亮与右侧一致。 */
   useEffect(() => {
-    if (selected === null && current !== null) reviewStore.setChangesFile(props.sessionId, current)
+    if (selected === null && current !== null) reviewStore.setChangesFile(props.sessionId, current, 'worktree')
   }, [selected, current, props.sessionId])
 
   const onSelectFile = useCallback((file: CommitFileItem): void => {
-    reviewStore.setChangesFile(props.sessionId, file.path)
+    reviewStore.setChangesFile(props.sessionId, file.path, 'worktree')
   }, [props.sessionId])
 
   // 树宽拖拽：与 ReviewView 同一套交互，共享同一个持久键。
@@ -181,7 +194,7 @@ export const WorkingChangesView = memo(function WorkingChangesView(props: Workin
           />
           <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
             {current !== null && props.sessionId !== undefined ? (
-              <WorkingDiff api={api} sessions={props.sessions} sessionId={props.sessionId} file={current} />
+              <WorkingDiff api={api} sessions={props.sessions} sessionId={props.sessionId} file={current} scope={scope} />
             ) : (
               <div className="dsh-review-wt-empty">
                 <div style={{ fontSize: 12.5 }}>{t('review.pickFile')}</div>
@@ -195,13 +208,14 @@ export const WorkingChangesView = memo(function WorkingChangesView(props: Workin
 })
 
 /** 单文件差异：GitDiffView 只吃一条资源地址，跨文件切换时按 key 重挂载即可重新取数。 */
-const WorkingDiff = memo(function WorkingDiff(props: { api: GitPanelApi; sessions?: unknown; sessionId: string; file: string }) {
+const WorkingDiff = memo(function WorkingDiff(props: { api: GitPanelApi; sessions?: unknown; sessionId: string; file: string; scope: DiffScope }) {
   return (
     <GitDiffView
-      key={props.file}
+      // 作用域进 key：同一文件在两个分组间切换时必须重挂载，不能沿用旧取数。
+      key={`${props.file}:${props.scope}`}
       api={props.api}
       sessions={props.sessions as never}
-      resourceAddress={addressOf(props.sessionId, props.file)}
+      resourceAddress={addressOf(props.sessionId, props.file, props.scope)}
     />
   )
 })

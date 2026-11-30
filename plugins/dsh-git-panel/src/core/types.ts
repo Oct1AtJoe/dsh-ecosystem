@@ -6,6 +6,15 @@ export interface GitError {
   message: string
 }
 
+/**
+ * diff 作用域：中间区双栏对比取哪两份内容。
+ *
+ * - `worktree`：HEAD ↔ 工作区（默认，旧地址无 `stage` query 时的行为）；
+ * - `staged`：HEAD ↔ 暂存区（`git diff --cached`）；
+ * - `unstaged`：暂存区 ↔ 工作区（`git diff`）。
+ */
+export type DiffScope = 'worktree' | 'staged' | 'unstaged'
+
 /** 一条分支记录（本地或远程）。 */
 export interface BranchRow {
   /** 短引用名（例如 `main`、`origin/feature/x`）。 */

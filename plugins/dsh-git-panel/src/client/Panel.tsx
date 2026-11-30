@@ -10,6 +10,7 @@ import type { BranchesView, BranchRow, GraphCommit, GraphView, OpResult } from '
 import type { Envelope, GitPanelApi } from './api.ts'
 import { runBatch } from './batch-stage.ts'
 import { changeBadgeOf, classifyChanges } from './change-groups.ts'
+import { DEFAULT_DIFF_SCOPE, type DiffScope } from './diff-scope.ts'
 import type { GitStatusCache } from './git-status.ts'
 import { layoutGraph, type LayoutCommit } from './graph.ts'
 import { EDGE_STROKE_WIDTH, graphEdgePath, visibleRowWindow } from './graph-geometry.ts'
@@ -97,7 +98,7 @@ body[data-ds-custom-theme] .dsh-gp-changes-pre {
 .dsh-gp-tabs { display:flex; border-bottom:1px solid var(--border); }
 .dsh-gp-tab { flex:1; text-align:center; padding:6px 0; cursor:pointer; color:var(--muted); }
 .dsh-gp-tab.active { color:var(--accent); border-bottom:2px solid var(--accent); font-weight:600; }
-.dsh-gp-body { flex:1; overflow:auto; padding:4px 0; }
+.dsh-gp-body { flex:1; overflow:auto; padding:4px 0; scrollbar-gutter: stable; }
 .dsh-gp-section { padding:8px 10px 4px; color:var(--muted); font-size:12px; font-weight:600;
   text-transform:uppercase; letter-spacing:0.4px; }
 .dsh-gp-branch-search { width:calc(100% - 16px); margin:4px 8px 4px; padding:4px 8px; font-size:12px;
@@ -1369,8 +1370,11 @@ export function GitPanel(props: {
   path: string
   api: GitPanelApi
   sessionId?: string
-  /** 在右侧栏以完整 Git 对比视图打开一个变更文件；返回是否成功。 */
-  onOpenDiff?: (file: string) => boolean
+  /**
+   * 在中间会话区以完整 Git 对比视图打开一个变更文件；返回是否成功。
+   * `scope` 由所在分组决定：已暂存组 = `staged`，更改组 = `unstaged`。
+   */
+  onOpenDiff?: (file: string, scope: DiffScope) => boolean
   /** 写操作后刷新变更缓存（文件树装饰共用）。 */
   onRefreshStatus?: () => void
   /** 外部共享的变更缓存，用于事件驱动自动刷新。 */
@@ -1495,7 +1499,10 @@ export function GitPanel(props: {
     () => classifyChanges(changes, { stagedStats, unstagedStats }),
     [changes, stagedStats, unstagedStats],
   )
-  const [diffState, setDiffState] = useState<{ file: string; content: string; busy: boolean } | null>(null)
+  const [diffState, setDiffState] = useState<{ file: string; scope: DiffScope; content: string; busy: boolean } | null>(null)
+  /** 列表项高亮：同一个文件可能同时出现在已暂存/未暂存两组，必须连作用域一起比。 */
+  const isDiffActive = (file: string, scope: DiffScope): boolean =>
+    diffState !== null && diffState.file === file && diffState.scope === scope
   const diffStateRef = useRef(diffState)
   diffStateRef.current = diffState
   // 分支名快速搜索过滤。
@@ -1602,8 +1609,11 @@ export function GitPanel(props: {
       const result = await api.status(path)
       const output = result.ok ? result.value.output : ''
       setStatusText(output)
-      setStagedStats(result.ok && result.value.stagedStats ? result.value.stagedStats : {})
-      setUnstagedStats(result.ok && result.value.unstagedStats ? result.value.unstagedStats : {})
+      const nextStaged = result.ok && result.value.stagedStats ? result.value.stagedStats : {}
+      const nextUnstaged = result.ok && result.value.unstagedStats ? result.value.unstagedStats : {}
+      // 值相同就复用旧对象：status 每 6 秒一轮，新对象会让右侧变更列表每轮重渲染（闪烁）。
+      setStagedStats((prev) => (JSON.stringify(prev) === JSON.stringify(nextStaged) ? prev : nextStaged))
+      setUnstagedStats((prev) => (JSON.stringify(prev) === JSON.stringify(nextUnstaged) ? prev : nextUnstaged))
       // porcelain 固定宽度：前 2 字符是 XY 状态码，第 3 字符是分隔空格，其余是路径。
       // 不能用 /^(\S+)\s+/：未暂存修改的 X 位本身是空格（" M path"），会被整行漏掉，
       // 导致「仅工作区修改」的文件在变更列表里彻底消失。
@@ -1614,18 +1624,30 @@ export function GitPanel(props: {
         const file = line.slice(3).trim()
         if (file !== '') list.push({ code, file })
       }
-      setChanges(list)
+      // 内容不变时复用旧数组，避免每 6 秒刷新都换引用导致右侧栏与内联 diff 重渲染。
+      setChanges((prev) => {
+        if (prev.length !== list.length) return list
+        for (let i = 0; i < list.length; i += 1) {
+          const a = prev[i]
+          const b = list[i]
+          if (a === undefined || b === undefined) return list
+          if (a.code !== b.code || a.file !== b.file) return list
+        }
+        return prev
+      })
       // 工作区已经一个变更都不剩：内联 diff 的锚点（变更清单）随之消失，必须一并
       // 收掉 diffState。否则 has-diff 模式会把 .dsh-gp-body 整体 display:none，
       // 分支搜索框与全部分支列表变白屏（用户实测：打开 diff 后提交，切到「分支」
       // 标签什么都没有，点「图谱」再切回来才恢复）。彻底对齐用 discardAll 里
       // 早已单独补的 setDiffState(null)，改在唯一的公共刷新出口收口。
       if (result.ok && list.length === 0) setDiffState(null)
-      const viewingFile = diffStateRef.current?.file
-      if (viewingFile) {
-        void api.diffFile(path, viewingFile).then((res) => {
+      const viewing = diffStateRef.current
+      if (viewing !== null) {
+        void api.diffFile(path, viewing.file, viewing.scope).then((res) => {
           if (res.ok) {
-            setDiffState((prev) => (prev && prev.file === viewingFile ? { ...prev, content: res.value.output } : prev))
+            setDiffState((prev) => (prev && prev.file === viewing.file && prev.scope === viewing.scope
+              ? { ...prev, content: res.value.output }
+              : prev))
           }
         })
       }
@@ -1656,20 +1678,22 @@ export function GitPanel(props: {
    * 只有外部没接线（`onOpenDiff` 缺省或返回 false）时才退回内联面板，
    * 保证面板单独使用时仍然可用。
    */
-  const loadDiff = useCallback(async (file: string): Promise<void> => {
+  const loadDiff = useCallback(async (file: string, scope: DiffScope = DEFAULT_DIFF_SCOPE): Promise<void> => {
     if (!path) return
-    if (onOpenDiff !== undefined && onOpenDiff(file)) {
+    if (onOpenDiff !== undefined && onOpenDiff(file, scope)) {
       // 中间区已接管：收起内联差异面板，避免两处同时显示同一个文件。
       if (diffStateRef.current !== null) setDiffState(null)
       return
     }
-    if (diffStateRef.current?.file === file) {
+    // 再点同一个「文件 + 作用域」才收起；换组点同一文件是切换作用域，不是关掉。
+    const held = diffStateRef.current
+    if (held !== null && held.file === file && held.scope === scope) {
       setDiffState(null)
       return
     }
-    setDiffState({ file, content: '', busy: true })
-    const result = await api.diffFile(path, file)
-    setDiffState({ file, content: result.ok ? result.value.output : tError(result.error?.code, result.error?.message ?? ''), busy: false })
+    setDiffState({ file, scope, content: '', busy: true })
+    const result = await api.diffFile(path, file, scope)
+    setDiffState({ file, scope, content: result.ok ? result.value.output : tError(result.error?.code, result.error?.message ?? ''), busy: false })
   }, [path, api, onOpenDiff])
 
   useEffect(() => {
@@ -2246,7 +2270,7 @@ export function GitPanel(props: {
                     {!collapsedGroups['conflicts'] ? (
                       <div className="dsh-gp-changes-list">
                         {conflicts.map((c) => (
-                          <div key={c.file} className={`dsh-gp-changes-item${diffState?.file === c.file ? ' active' : ''}`} onClick={() => void loadDiff(c.file)}>
+                          <div key={c.file} className={`dsh-gp-changes-item${isDiffActive(c.file, 'worktree') ? ' active' : ''}`} onClick={() => void loadDiff(c.file, 'worktree')}>
                             <ChangeBadge code={c.code} />
                             <span className="dsh-gp-changes-file" title={c.file}>{c.file}</span>
                             <FileStats insertions={c.insertions} deletions={c.deletions} />
@@ -2280,7 +2304,7 @@ export function GitPanel(props: {
                     {!collapsedGroups['staged'] ? (
                       <div className="dsh-gp-changes-list">
                         {staged.map((c) => (
-                          <div key={c.file} className={`dsh-gp-changes-item${diffState?.file === c.file ? ' active' : ''}`} onClick={() => void loadDiff(c.file)}>
+                          <div key={c.file} className={`dsh-gp-changes-item${isDiffActive(c.file, 'staged') ? ' active' : ''}`} onClick={() => void loadDiff(c.file, 'staged')}>
                             <ChangeBadge code={c.code} />
                             <span className="dsh-gp-changes-file" title={c.file}>{c.file}</span>
                             <FileStats insertions={c.insertions} deletions={c.deletions} />
@@ -2338,8 +2362,8 @@ export function GitPanel(props: {
                     {!collapsedGroups['unstaged'] ? (
                       <div className="dsh-gp-changes-list">
                         {unstaged.map((c) => (
-                          <div key={c.file} className={`dsh-gp-changes-item${diffState?.file === c.file ? ' active' : ''}`}
-                            onClick={() => void loadDiff(c.file)}>
+                          <div key={c.file} className={`dsh-gp-changes-item${isDiffActive(c.file, 'unstaged') ? ' active' : ''}`}
+                            onClick={() => void loadDiff(c.file, 'unstaged')}>
                             <ChangeBadge code={c.code} />
                             <span className="dsh-gp-changes-file" title={c.file}>{c.file}</span>
                             <FileStats insertions={c.insertions} deletions={c.deletions} />

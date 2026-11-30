@@ -476,18 +476,47 @@ var GitService = class {
     }
     return { ok: true, output: run.stdout.trim() };
   }
-  /** 单个文件的变更 diff（已暂存 + 未暂存，git diff HEAD -- <file>）。 */
-  async diffFile(path, file) {
+  /**
+   * 单个文件的变更 diff。
+   *
+   * @param scope - `worktree`：HEAD ↔ 工作区（默认，历史行为）；`staged`：HEAD ↔
+   *   暂存区（`--cached`）；`unstaged`：暂存区 ↔ 工作区（`git diff`）。
+   */
+  async diffFile(path, file, scope = "worktree") {
     const canonical = await this.requireWorkspace(path);
     const name = file.trim();
     if (name === "" || name.startsWith("/") || name === ".." || name.includes("/../")) {
       return { ok: false, output: "", error: { code: "invalid-file", message: "\u975E\u6CD5\u6587\u4EF6\u8DEF\u5F84" } };
     }
-    const run = await this.runner.run(["diff", "HEAD", "--", name], canonical);
+    const args = scope === "staged" ? ["diff", "--cached", "--", name] : scope === "unstaged" ? ["diff", "--", name] : ["diff", "HEAD", "--", name];
+    const run = await this.runner.run(args, canonical);
     if (run.exitCode !== 0) {
       return { ok: false, output: "", error: { code: "diff-failed", message: run.stderr.trim() || "git diff failed" } };
     }
     return { ok: true, output: run.stdout };
+  }
+  /**
+   * 单个文件在指定作用域下的增删行数（`git diff --numstat`）。
+   *
+   * 中间区用 LCS 对齐渲染行，但头部统计统一采用 git 的 numstat：git 的 xdiff 在
+   * 重排较多的 hunk 上会比最优 LCS 多计几行「移动」，而右侧面板显示的也是 numstat。
+   * 两边同源，才不会出现「头部 +679 / 面板 +691」这种错位。
+   */
+  async diffStatOf(path, file, scope = "worktree") {
+    const canonical = await this.requireWorkspace(path);
+    const name = file.trim();
+    if (name === "" || name.startsWith("/") || name === ".." || name.includes("/../")) {
+      return { ok: false, error: { code: "invalid-file", message: "\u975E\u6CD5\u6587\u4EF6\u8DEF\u5F84" } };
+    }
+    const args = scope === "staged" ? ["diff", "--cached", "--numstat", "--", name] : scope === "unstaged" ? ["diff", "--numstat", "--", name] : ["diff", "HEAD", "--numstat", "--", name];
+    const run = await this.runner.run(args, canonical);
+    if (run.exitCode !== 0) {
+      return { ok: false, error: { code: "diff-failed", message: run.stderr.trim() || "git diff --numstat failed" } };
+    }
+    const line = run.stdout.split("\n").find((entry) => entry.trim() !== "") ?? "";
+    const [rawAdded, rawRemoved] = line.split("	");
+    const toNumber = (raw) => raw !== void 0 && /^\d+$/u.test(raw) ? Number(raw) : null;
+    return { ok: true, added: toNumber(rawAdded), removed: toNumber(rawRemoved) };
   }
   /**
    * 暂存区（staged）的变更内容，外加仓库最近的提交主题。
@@ -522,6 +551,37 @@ var GitService = class {
     const run = await this.runner.run(["show", `HEAD:${tracked}`], toplevel);
     if (run.exitCode !== 0) {
       return { ok: false, output: "", error: { code: "show-failed", message: run.stderr.trim() || "git show HEAD failed" } };
+    }
+    return { ok: true, output: run.stdout };
+  }
+  /**
+   * 获取文件在暂存区（index）中的内容（`git show :<仓库相对路径>`）。
+   *
+   * HEAD 是最后一次提交的快照，index 是「已暂存但还没提交」的快照；面板的
+   * 「已暂存的更改」分组要看 HEAD ↔ index，就必须能单独取到 index 内容。
+   *
+   * index 中没有这个文件（未跟踪、或已暂存删除）**不是错误**：返回 `not-in-index`，
+   * 由调用方按空内容处理，才能正确显示「全新增 / 全删除」，而不是弹一条红字。
+   */
+  async showIndex(path, file) {
+    const canonical = await this.requireWorkspace(path);
+    const name = file.trim();
+    if (!safeRelative(name)) {
+      return { ok: false, output: "", error: { code: "invalid-file", message: "\u975E\u6CD5\u6587\u4EF6\u8DEF\u5F84" } };
+    }
+    const { toplevel } = await this.rootsOf(canonical);
+    const absolute = resolvePath(canonical, name);
+    if (!inside(canonical, absolute)) {
+      return { ok: false, output: "", error: { code: "outside-workspace", message: "\u6587\u4EF6\u4F4D\u4E8E\u5DE5\u4F5C\u533A\u5916" } };
+    }
+    const tracked = relativePath(toplevel, absolute).split(sep).join("/");
+    const run = await this.runner.run(["show", `:${tracked}`], toplevel);
+    if (run.exitCode !== 0) {
+      const stderr = run.stderr.trim();
+      if (/does not exist|not in the index|exists on disk, but not in/iu.test(stderr)) {
+        return { ok: false, output: "", error: { code: "not-in-index", message: stderr || "not in index" } };
+      }
+      return { ok: false, output: "", error: { code: "show-failed", message: stderr || "git show :file failed" } };
     }
     return { ok: true, output: run.stdout };
   }
@@ -1466,7 +1526,21 @@ function route(service, ctx) {
             json(res, { ok: false, error: BAD_REQUEST }, 400);
             return;
           }
-          const value = await service.diffFile(root, file);
+          const rawScope = payload?.scope;
+          const scope = rawScope === "staged" || rawScope === "unstaged" ? rawScope : "worktree";
+          const value = await service.diffFile(root, file, scope);
+          json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST });
+          return;
+        }
+        case "/git-panel/diff-stat": {
+          const file = field(payload, "file");
+          if (file === null) {
+            json(res, { ok: false, error: BAD_REQUEST }, 400);
+            return;
+          }
+          const rawScope = payload?.scope;
+          const scope = rawScope === "staged" || rawScope === "unstaged" ? rawScope : "worktree";
+          const value = await service.diffStatOf(root, file, scope);
           json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST });
           return;
         }
@@ -1477,6 +1551,16 @@ function route(service, ctx) {
             return;
           }
           const value = await service.showHead(root, file);
+          json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST });
+          return;
+        }
+        case "/git-panel/show-index": {
+          const file = field(payload, "file");
+          if (file === null) {
+            json(res, { ok: false, error: BAD_REQUEST }, 400);
+            return;
+          }
+          const value = await service.showIndex(root, file);
           json(res, value.ok ? { ok: true, value } : { ok: false, error: value.error ?? BAD_REQUEST });
           return;
         }

@@ -2,6 +2,15 @@
 
 `dsh-git-panel` 的版本变更记录。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.35] - 2026-11-30
+
+### Fixed
+- **变更区已暂存 / 未暂存作用域精准隔离**：点击右侧面板「更改」组仅对比暂存区 ↔ 工作区（`?stage=unstaged`，保留编辑保存与「暂存」按钮）；点击「已暂存的更改」组仅对比 HEAD ↔ 暂存区（`?stage=staged`，隐藏编辑保存并切为「取消暂存」）；从中间审阅 Tab 文件树进入保持工作区总览（HEAD ↔ 工作区）。新增 `diff-scope.ts`、`showIndex`（`git show :path`）及三态 `diffFile` 路由支持。
+- **大文件 diff 算法阈值与头部行数统计对齐**：`diff.ts` `LCS_CELL_CAP` 由 4M 提至 32M（`<= 65535` 行改用 `Uint16Array` 省半内存），避免数千行文件退化为全量重写；新增 `/git-panel/diff-stat`（`git diff [--cached] --numstat`），使 `GitDiffView` 头部 `+N −M` 与右侧变更树同源一致。
+- **Diff 页面加载后延迟闪烁与下半部分跳动根治**：
+  1. 避开 `dsh-perf-boost` 误劫持：`DiffTable` 根元素由 `<div>` 改为 `<article>`，绕过其每 2.5 秒对 `[data-slot="conversation.session"]` 下 `div,ul,ol,section,main` 的长列表扫描（此前会把 `>= 24` 行的 diff 表注入 `.dpb-cv` 与错误的 `48px` 行高占位，导致加载数秒后闪烁及下半部分跳动），并在 `review.css.ts` 追加 `.dsh-review-root .dpb-cv` 强覆盖为 `content-visibility: visible` 兜底。
+  2. 静默刷新与防抖：已有 diff 行时不再用「加载中」遮罩替换正文；`setHostStat`/`setFiles`/`setChanges`/`stagedStats`/`unstagedStats` 做值去重、cwd 空值沿用上次有效值、同参 `load()` 800ms 去重；`load()` 内同批同步 `setBaseline` 消除工作区首帧保存按钮脉冲闪烁；`.dsh-review-root`/`.dsh-gd` 加 `contain: layout paint`，`.dsh-gd-scroll`/`.dsh-gp-body` 加 `scrollbar-gutter: stable`。
+
 ## [0.1.34] - 2026-11-18
 
 ### Fixed

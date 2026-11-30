@@ -9,11 +9,15 @@
  * @module dsh-git-panel/client/refs
  */
 
-/** 一个工作区文件引用：会话身份 + 工作区相对路径（正斜杠分隔）。 */
+import { DEFAULT_DIFF_SCOPE, parseScope, scopeQuery, type DiffScope } from './diff-scope.ts'
+
+/** 一个工作区文件引用：会话身份 + 工作区相对路径（正斜杠分隔）+ diff 作用域。 */
 export interface FileRef {
   sessionId: string
   /** 工作区相对路径，正斜杠分隔，未做 URL 解码之外的任何改写。 */
   path: string
+  /** diff 作用域（`?stage=` query）；缺省为 `worktree`（HEAD ↔ 工作区）。 */
+  scope: DiffScope
 }
 
 /** 会话文件地址前缀（`dsh-resource://file/`）。 */
@@ -28,15 +32,17 @@ export function parseFileAddress(address: string): FileRef | undefined {
   if (typeof address !== 'string' || !address.startsWith(FILE_PREFIX)) return undefined
   const cut = address.search(/[?#]/u)
   const rest = address.slice(FILE_PREFIX.length, cut === -1 ? undefined : cut)
+  const query = cut === -1 ? '' : address.slice(cut)
   const segments = rest.split('/')
-  const scope = segments.shift()
-  if (scope !== 'session') return undefined
+  const head = segments.shift()
+  if (head !== 'session') return undefined
   const session = segments.shift()
   if (session === undefined || session === '' || segments.length === 0) return undefined
   try {
     return {
       sessionId: decodeURIComponent(session),
       path: segments.map((segment) => decodeURIComponent(segment)).join('/'),
+      scope: parseScope(new URLSearchParams(query).get('stage')),
     }
   } catch {
     return undefined
@@ -49,9 +55,9 @@ export function parseFileAddress(address: string): FileRef | undefined {
  * @param relative - 工作区相对路径。
  * @returns `dsh-resource://file/session/<id>/<seg>...` 形式的地址。
  */
-export function addressOf(sessionId: string, relative: string): string {
+export function addressOf(sessionId: string, relative: string, scope: DiffScope = DEFAULT_DIFF_SCOPE): string {
   const encoded = relative.split('/').map((segment) => encodeURIComponent(segment)).join('/')
-  return `${FILE_PREFIX}session/${encodeURIComponent(sessionId)}/${encoded}`
+  return `${FILE_PREFIX}session/${encodeURIComponent(sessionId)}/${encoded}${scopeQuery(scope)}`
 }
 
 /**

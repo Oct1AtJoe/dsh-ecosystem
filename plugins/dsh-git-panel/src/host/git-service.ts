@@ -13,7 +13,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type { SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
-import type { BranchesView, BranchRow, CommitDetail, CommitFileDiffResult, CommitFileItem, FileNumstat, FileStatusView, GitError, GraphCommit, GraphTips, GraphView, OpResult, WorkspaceFileRead } from '../core/types.ts'
+import type { BranchesView, BranchRow, CommitDetail, CommitFileDiffResult, CommitFileItem, DiffScope, FileNumstat, FileStatusView, GitError, GraphCommit, GraphTips, GraphView, OpResult, WorkspaceFileRead } from '../core/types.ts'
 
 /** 一次已完成的 git 调用。 */
 export interface GitRunResult {
@@ -623,18 +623,56 @@ export class GitService {
     return { ok: true, output: run.stdout.trim() }
   }
 
-  /** 单个文件的变更 diff（已暂存 + 未暂存，git diff HEAD -- <file>）。 */
-  async diffFile(path: string, file: string): Promise<{ ok: boolean; output: string; error?: { code: string; message: string } }> {
+  /**
+   * 单个文件的变更 diff。
+   *
+   * @param scope - `worktree`：HEAD ↔ 工作区（默认，历史行为）；`staged`：HEAD ↔
+   *   暂存区（`--cached`）；`unstaged`：暂存区 ↔ 工作区（`git diff`）。
+   */
+  async diffFile(path: string, file: string, scope: DiffScope = 'worktree'): Promise<{ ok: boolean; output: string; error?: { code: string; message: string } }> {
     const canonical = await this.requireWorkspace(path)
     const name = file.trim()
     if (name === '' || name.startsWith('/') || name === '..' || name.includes('/../')) {
       return { ok: false, output: '', error: { code: 'invalid-file', message: '非法文件路径' } }
     }
-    const run = await this.runner.run(['diff', 'HEAD', '--', name], canonical)
+    const args = scope === 'staged'
+      ? ['diff', '--cached', '--', name]
+      : scope === 'unstaged' ? ['diff', '--', name] : ['diff', 'HEAD', '--', name]
+    const run = await this.runner.run(args, canonical)
     if (run.exitCode !== 0) {
       return { ok: false, output: '', error: { code: 'diff-failed', message: run.stderr.trim() || 'git diff failed' } }
     }
     return { ok: true, output: run.stdout }
+  }
+
+  /**
+   * 单个文件在指定作用域下的增删行数（`git diff --numstat`）。
+   *
+   * 中间区用 LCS 对齐渲染行，但头部统计统一采用 git 的 numstat：git 的 xdiff 在
+   * 重排较多的 hunk 上会比最优 LCS 多计几行「移动」，而右侧面板显示的也是 numstat。
+   * 两边同源，才不会出现「头部 +679 / 面板 +691」这种错位。
+   */
+  async diffStatOf(
+    path: string,
+    file: string,
+    scope: DiffScope = 'worktree',
+  ): Promise<{ ok: boolean; added?: number | null; removed?: number | null; error?: { code: string; message: string } }> {
+    const canonical = await this.requireWorkspace(path)
+    const name = file.trim()
+    if (name === '' || name.startsWith('/') || name === '..' || name.includes('/../')) {
+      return { ok: false, error: { code: 'invalid-file', message: '非法文件路径' } }
+    }
+    const args = scope === 'staged'
+      ? ['diff', '--cached', '--numstat', '--', name]
+      : scope === 'unstaged' ? ['diff', '--numstat', '--', name] : ['diff', 'HEAD', '--numstat', '--', name]
+    const run = await this.runner.run(args, canonical)
+    if (run.exitCode !== 0) {
+      return { ok: false, error: { code: 'diff-failed', message: run.stderr.trim() || 'git diff --numstat failed' } }
+    }
+    const line = run.stdout.split('\n').find((entry) => entry.trim() !== '') ?? ''
+    const [rawAdded, rawRemoved] = line.split('\t')
+    const toNumber = (raw: string | undefined): number | null => (raw !== undefined && /^\d+$/u.test(raw) ? Number(raw) : null)
+    return { ok: true, added: toNumber(rawAdded), removed: toNumber(rawRemoved) }
   }
 
   /**
@@ -674,6 +712,39 @@ export class GitService {
     const run = await this.runner.run(['show', `HEAD:${tracked}`], toplevel)
     if (run.exitCode !== 0) {
       return { ok: false, output: '', error: { code: 'show-failed', message: run.stderr.trim() || 'git show HEAD failed' } }
+    }
+    return { ok: true, output: run.stdout }
+  }
+
+  /**
+   * 获取文件在暂存区（index）中的内容（`git show :<仓库相对路径>`）。
+   *
+   * HEAD 是最后一次提交的快照，index 是「已暂存但还没提交」的快照；面板的
+   * 「已暂存的更改」分组要看 HEAD ↔ index，就必须能单独取到 index 内容。
+   *
+   * index 中没有这个文件（未跟踪、或已暂存删除）**不是错误**：返回 `not-in-index`，
+   * 由调用方按空内容处理，才能正确显示「全新增 / 全删除」，而不是弹一条红字。
+   */
+  async showIndex(path: string, file: string): Promise<{ ok: boolean; output: string; error?: { code: string; message: string } }> {
+    const canonical = await this.requireWorkspace(path)
+    const name = file.trim()
+    if (!safeRelative(name)) {
+      return { ok: false, output: '', error: { code: 'invalid-file', message: '非法文件路径' } }
+    }
+    const { toplevel } = await this.rootsOf(canonical)
+    const absolute = resolvePath(canonical, name)
+    if (!inside(canonical, absolute)) {
+      return { ok: false, output: '', error: { code: 'outside-workspace', message: '文件位于工作区外' } }
+    }
+    const tracked = relativePath(toplevel, absolute).split(sep).join('/')
+    const run = await this.runner.run(['show', `:${tracked}`], toplevel)
+    if (run.exitCode !== 0) {
+      const stderr = run.stderr.trim()
+      // 实测文案：`fatal: path 'x' does not exist (neither on disk nor in the index)`。
+      if (/does not exist|not in the index|exists on disk, but not in/iu.test(stderr)) {
+        return { ok: false, output: '', error: { code: 'not-in-index', message: stderr || 'not in index' } }
+      }
+      return { ok: false, output: '', error: { code: 'show-failed', message: stderr || 'git show :file failed' } }
     }
     return { ok: true, output: run.stdout }
   }

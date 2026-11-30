@@ -95,7 +95,9 @@ export const DiffTable = memo(function DiffTable(props: DiffTableProps) {
   const style = fontSize === undefined ? undefined : { fontSize: `${fontSize}px` }
 
   return (
-    <div className={`dsh-review-table${wrap ? ' wrap' : ''}`} style={style}>
+    // 使用 <article> 而非 <div>：避开 dsh-perf-boost 的 querySelectorAll('div,ul,ol,section,main') 误扫，
+    // 防止其每 2.5s 给高密度 diff 表注入 .dpb-cv (content-visibility:auto + 48px 错估行高) 引发闪烁。
+    <article className={`dsh-review-table${wrap ? ' wrap' : ''}`} style={style}>
       {items.map((item) => {
         if (item.kind === 'gap') {
           return (
@@ -149,6 +151,6 @@ export const DiffTable = memo(function DiffTable(props: DiffTableProps) {
           </div>
         )
       })}
-    </div>
+    </article>
   )
 })
