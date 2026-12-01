@@ -33,7 +33,8 @@ const KANYE_PET_IPC = {
 	setSize: "dsh-pet:set-size",
 	setVisible: "dsh-pet:set-visible",
 	showMain: "dsh-pet:show-main",
-	openSession: "dsh-pet:open-session"
+	openSession: "dsh-pet:open-session",
+	notify: "dsh-pet:notify"
 };
 /**
  * 创建桌面宠物透明置顶窗口，并安装其 IPC。
@@ -262,6 +263,28 @@ function installKanyePetWindow(getMainWindow) {
 			console.warn("kanye-pet: open session event failed", error);
 		});
 	});
+	ipcMain.handle(KANYE_PET_IPC.notify, (event, payload) => {
+		if (!fromPet(event)) throw new Error("kanye-pet: rejected IPC from an unowned renderer");
+		const p = payload && typeof payload === "object" ? payload : {};
+		const title = typeof p.title === "string" ? p.title : "";
+		if (title === "") return;
+		const body = typeof p.body === "string" ? p.body : "";
+		const sessionId = typeof p.sessionId === "string" ? p.sessionId : "";
+		const notification = new Notification({ title, body, silent: true });
+		notification.on("click", () => {
+			const window = getMainWindow();
+			if (window === void 0 || window.isDestroyed()) return;
+			if (window.isMinimized()) window.restore();
+			window.show();
+			window.focus();
+			if (sessionId !== "") {
+				window.webContents.executeJavaScript(
+					"window.dispatchEvent(new CustomEvent('dsh:open-session', { detail: { sessionId: " + JSON.stringify(sessionId) + " } }));"
+				).catch(() => {});
+			}
+		});
+		notification.show();
+	});
 	createPetWindow();
 	app.on("will-quit", () => {
 		if (petWindow !== void 0 && !petWindow.isDestroyed()) petWindow.destroy();
@@ -328,6 +351,7 @@ contextBridge.exposeInMainWorld("petDesktop", {
 	setSize: (width, height) => ipcRenderer.invoke("dsh-pet:set-size", width, height),
 	setVisible: (visible) => ipcRenderer.invoke("dsh-pet:set-visible", visible),
 	showMain: () => ipcRenderer.invoke("dsh-pet:show-main"),
-	openSession: (sessionId) => ipcRenderer.invoke("dsh-pet:open-session", sessionId)
+	openSession: (sessionId) => ipcRenderer.invoke("dsh-pet:open-session", sessionId),
+	notify: (payload) => ipcRenderer.invoke("dsh-pet:notify", payload)
 });
 `

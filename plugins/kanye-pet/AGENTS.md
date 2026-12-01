@@ -451,17 +451,20 @@ shim 按宿主分两支：
 ```
 new Notification(title, options)
   → 有 window.__dshNotifyBridge？（Tauri 壳遗留分支）
-      是 → 查 desktopNotificationEnabled，经桥转 Windows Toast
-      否 → Electron / 浏览器分支：
-            fetch('/kanye-pet/config', { cache: 'no-store' })
-            desktopPetEnabled === true  → 直接吞掉（由桌宠气泡接管）
-            否则 / fetch 失败          → 原生 new Notification(...)
+      是 → 查 desktopNotificationEnabled，经桥转 Windows Toast（异步 fire）
+      否 → Electron / 浏览器分支（单一决策点 desktopPetEnabled，用同步快照判断）：
+            petOn === true   → 返回 close 存根，吞掉系统通知（由桌宠气泡接管）
+            petOn === false  → 同步 return new RawNotification(...)   ← 真实实例
 ```
 
-> **关键**：Electron 分支的 fetch 用**相对路径** `/kanye-pet/config`。
-> 硬编码 `http://127.0.0.1:3080` 在桌面端会打空（Host 端口随机）、且跨源。
-> 配置读不到时**保持原行为**（宁可多弹一条，也不静默丢通知）。
+> **关键**：
+> - 构造函数**不能 await**。Electron 分支用后台刷新的同步快照 `petOn`（安装时 + 每次 new 时刷新；
+>   读不到就放行——宁可多弹一条，也不静默丢通知）。**绝不能**异步创建真实通知却返回假 `this`：
+>   那样真实实例无人引用会被 GC，其它插件（如 claude-style）的 `onclick/close/onerror` 全部失效。
+> - fetch 用**相对路径** `/kanye-pet/config`；硬编码 `http://127.0.0.1:3080` 在桌面端会打空（端口随机）、且跨源。
 
+
+> **桌宠关闭时的系统通知（2026-12-01）**：host 门控改为 `notificationsEnabled()`（桌宠开 **或** 桌面端通知开都生成通知）；当 `desktopPetEnabled===false` 且 `desktopNotificationEnabled!==false` 时，host 的 `showWindowsToast()` 用 PowerShell 直接发**真实 Windows Toast**（AUMID `electron.app.DeepSeek Harness`，静默、按 tag 去重），绕过渲染进程权限/隐藏窗口限制；桌宠开仍走气泡。**（2026-12-01 最终版，点击跳转已实现）** 桌宠关闭且 desktopNotificationEnabled!==false 时，pet.js 经 preload 桥 window.petDesktop.notify() 调主进程，用 Electron 原生 Notification 弹**真实 Windows 通知**（静默）；点击触发 dsh-pet:open-session → 前置主窗并切到对应会话。host 侧 showWindowsToast（PowerShell）降级为“无壳补丁时”的回退，默认关闭（HOST_TOAST_FALLBACK=false）以免双弹。壳补丁需含 dsh-pet:notify IPC + preload notify。
 
 ### 5.4 通知链路细节
 

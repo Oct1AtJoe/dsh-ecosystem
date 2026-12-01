@@ -73,43 +73,47 @@ export function apply(ctx: ClientContext): void {
     return () => { window.removeEventListener('dsh:open-session', onOpenSession) }
   }, 'ui-kanye-pet: dsh:open-session jump')
 
-  // Desktop notification runtime patch (Plan A):
-  // Ensure notifications are immediately controlled by desktopNotificationEnabled
-  // in the active session without requiring an immediate exe rebuild.
+  // Desktop notification shim — 单一决策点：desktopPetEnabled（见 AGENTS §5.3 / §9.6#8）。
   //
   // 两条宿主分支：
-  // - Tauri 壳：注入 `__dshNotifyBridge`，通知要经桥转成 Windows Toast；
-  // - Electron 官方壳（真 Chromium，无桥）：`new Notification()` 直接出系统通知。
-  //   桌宠开启时必须吞掉，否则桌宠气泡与系统 Toast 重复弹（Tauri 版靠壳注入
-  //   ShimNotification 解决，Electron 侧由本 shim 承担同一职责）。
+  // - Tauri 壳（存在 __dshNotifyBridge）：查 desktopNotificationEnabled，经桥转 Windows Toast；
+  // - Electron 官方壳（真 Chromium，无桥）：桌宠开 → 由桌宠气泡接管，吞掉系统通知；
+  //   桌宠关 → 同步返回**真实** Notification 实例（onclick/close/onerror 均可用）。
+  //
+  // 关键修复：Electron 分支改用「同步配置快照」判断，绝不在构造函数里 await fetch。
+  // 旧实现异步创建真实通知却返回假 this、且真实实例无人引用 → 其它插件（如 claude-style）
+  // 的通知被 GC 丢弃、点击/关闭全失效。现在 petOn 为 false 时直接 return new RawNotification(...)。
   ctx.effect(() => {
     const RawNotification = window.Notification
     if (typeof RawNotification !== 'function') return () => {}
 
-    // 同源相对路径：Electron 桌面端与 Web GUI 都由 Host 提供本页，端口随启动变化，
-    // 硬编码 3080 在桌面端（随机端口）恒打空。
+    const bridge = (window as unknown as { __dshNotifyBridge?: { fire?: (p: unknown) => void } }).__dshNotifyBridge
+
+    // 同源相对路径：端口随启动变化，硬编码端口会打空。
     const readPetConfig = (): Promise<{ desktopPetEnabled?: boolean; desktopNotificationEnabled?: boolean }> =>
       fetch('/kanye-pet/config', { cache: 'no-store' })
         .then(async (r) => {
           const b = (await r.json()) as Record<string, unknown>
-          const cfg = (b?.config ?? b ?? {}) as { desktopPetEnabled?: boolean; desktopNotificationEnabled?: boolean }
-          return cfg
+          return (b?.config ?? b ?? {}) as { desktopPetEnabled?: boolean; desktopNotificationEnabled?: boolean }
         })
 
+    // 同步快照：初始放行（读不到就宁可多弹一条，也不静默丢通知），之后每次 new 时后台刷新。
+    let petOn = false
+    const refreshPetOn = (): void => {
+      if (bridge?.fire) return // Tauri 分支不依赖此快照
+      void readPetConfig()
+        .then((cfg) => { petOn = cfg.desktopPetEnabled === true })
+        .catch(() => {})
+    }
+    refreshPetOn()
+
     function DynamicNotification(this: unknown, title: string, options?: NotificationOptions): unknown {
-      const bridge = (window as unknown as { __dshNotifyBridge?: { fire?: (p: unknown) => void } }).__dshNotifyBridge
       if (!bridge?.fire) {
-        // Electron / 浏览器：桌宠开着就由桌宠气泡接管，不再出系统通知。
-        // 配置读不到时保持原行为（宁可多弹一条，也不静默丢通知）。
-        void readPetConfig()
-          .then((cfg) => {
-            if (cfg.desktopPetEnabled === true) return
-            new (RawNotification as unknown as { new (t: string, o?: NotificationOptions): unknown })(title, options)
-          })
-          .catch(() => {
-            new (RawNotification as unknown as { new (t: string, o?: NotificationOptions): unknown })(title, options)
-          })
-        return this
+        const suppressed = petOn
+        refreshPetOn() // 后台刷新，供下一次判断（宁可多弹一条，不静默丢）
+        if (suppressed) return { close(): void {} } as unknown as Notification // 桌宠气泡接管
+        // 同步返回真实实例：调用方持有它，onclick/close/onerror 均可正常使用
+        return new (RawNotification as unknown as { new (t: string, o?: NotificationOptions): unknown })(title, options)
       }
       const payload = {
         type: 'dsh-notification',
@@ -122,12 +126,10 @@ export function apply(ctx: ClientContext): void {
       }
       void readPetConfig()
         .then((cfg) => {
-          if (cfg.desktopNotificationEnabled !== false) {
-            bridge.fire?.(payload)
-          }
+          if (cfg.desktopNotificationEnabled !== false) bridge?.fire?.(payload)
         })
         .catch(() => {
-          bridge.fire?.(payload)
+          bridge?.fire?.(payload)
         })
       return this
     }
@@ -138,5 +140,5 @@ export function apply(ctx: ClientContext): void {
     return () => {
       window.Notification = RawNotification
     }
-  }, 'ui-kanye-pet: dynamic notification shim')
+  }, 'ui-kanye-pet: desktop notification shim')
 }

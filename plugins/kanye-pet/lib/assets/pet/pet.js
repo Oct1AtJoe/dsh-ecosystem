@@ -336,6 +336,43 @@ function escapeHtml(s) {
   }[c]))
 }
 
+// 桌面端通知：桌宠关闭时发真实 Windows 通知（宠物窗口原生 Notification），
+// 点击 -> window.petDesktop.openSession(sessionId) 打开并切到对应会话。静默。
+function showDesktopToast(n) {
+  try {
+    if (typeof Notification !== 'function') { console.log('[pet] Notification unavailable'); return }
+    if (Notification.permission === 'denied') { console.log('[pet] Notification permission denied'); return }
+    const t = new Notification(n.title || 'DeepSeek Harness', {
+      body: n.body || '',
+      tag: n.tag || undefined,
+      silent: true,
+    })
+    t.onclick = () => {
+      try { window.petDesktop?.openSession(n.sessionId) } catch (e) {}
+      try { t.close() } catch (e) {}
+    }
+  } catch (e) {
+    console.log('[pet] showDesktopToast error:', e)
+  }
+}
+
+// 通知分派：桌宠开 -> 气泡；桌宠关且桌面通知开 -> 原生通知；统一去重。
+function handleNotification(n) {
+  if (!n || n.tag === lastNotifTag) return
+  if (currentConfig.desktopPetEnabled === false) {
+    lastNotifTag = n.tag
+    if (currentConfig.desktopNotificationEnabled !== false) {
+      if (typeof window.petDesktop?.notify === 'function') {
+        window.petDesktop.notify({ title: n.title || 'DeepSeek Harness', body: n.body || '', sessionId: n.sessionId })
+      } else {
+        showDesktopToast(n)
+      }
+    }
+    return
+  }
+  showBubble(n)
+}
+
 // ---- Config ----
 // enabled: 控制 Web GUI 内浮宠（浏览器 client half）
 // desktopPetEnabled: 控制 Electron 桌面窗口宠物（本文件）
@@ -488,7 +525,7 @@ async function pollState() {
     const body = await res.json();
     const n = body?.notification ?? null;
     console.log('[pet] pollState: notification=', JSON.stringify(n));
-    showBubble(n);
+    handleNotification(n);
   } catch (e) {
     console.log('[pet] pollState error:', e);
   }

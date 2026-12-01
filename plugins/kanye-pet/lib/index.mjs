@@ -8,8 +8,9 @@
 // 安全：/interact 校验跨源（CSRF）；body 上限 1KB；assets 路径净化拒绝 `\` 段（Windows 穿越）。
 // 持久化：状态存 <dshHome>/data/whale-girl/state.json（.tmp + rename 原子写，1s 防抖，
 // 事件记账时落盘；disable 时末次落盘）。
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, renameSync, appendFileSync } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
+import { spawn } from 'node:child_process'
 import {
   INITIAL_STATE, recordTaskCompleted, recordFailure, recordSession, recordSessionResume, recordActive,
 } from './src/pet-state.mjs'
@@ -138,6 +139,46 @@ export function apply(ctx, config) {
   // 在 apply 里快照成普通对象会永远停在启动时的值（实测量：设置页改完、patch 写对、
   // /config 仍返回旧值 —— 2026-10-18 踩坑）。
   const cfg = () => ({ ...DEFAULTS, ...unwrapConfig(config) })
+  // 通知开关：桌宠开 或 桌面端通知开，都要生成通知（否则关桌宠时整条通知链不跑）。
+  const notificationsEnabled = () =>
+    cfg().desktopPetEnabled !== false || cfg().desktopNotificationEnabled !== false
+  // 点击跳转由宠物窗口原生通知负责；host PowerShell Toast 仅作无宠物窗时的回退，默认关闭以免双弹。
+  const HOST_TOAST_FALLBACK = false
+  // 桌面端系统通知：宿主侧直接发 Windows Toast（确定性，绕过渲染进程权限/隐藏窗口限制）。
+  const TOAST_PS = `$ErrorActionPreference='SilentlyContinue'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
+$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$n=$t.GetElementsByTagName('text')
+$n.Item(0).AppendChild($t.CreateTextNode($env:DSH_TOAST_TITLE)) | Out-Null
+$n.Item(1).AppendChild($t.CreateTextNode($env:DSH_TOAST_BODY)) | Out-Null
+$toast=[Windows.UI.Notifications.ToastNotification]::new($t)
+if ($env:DSH_TOAST_TAG) { $toast.Tag = $env:DSH_TOAST_TAG }
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('electron.app.DeepSeek Harness').Show($toast)`
+  // powershell 全路径（不依赖 PATH）；detached:true 会导致 WinRT Toast 根本不投递（实测），故不用 detached。
+  const POWERSHELL = join(process.env.SystemRoot || 'C:/Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const toastLog = (msg) => {
+    try { appendFileSync(join(process.env.USERPROFILE || '.', '.dsh', 'logs', 'kanye-toast.log'), `[${new Date().toISOString()}] ${msg}\n`) } catch {}
+  }
+  const showWindowsToast = (title, body, tag) => {
+    try {
+      const child = spawn(POWERSHELL, [
+        '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
+        '-EncodedCommand', Buffer.from(TOAST_PS, 'utf16le').toString('base64'),
+      ], {
+        windowsHide: true, stdio: 'ignore',
+        env: {
+          ...process.env,
+          DSH_TOAST_TITLE: String(title ?? ''),
+          DSH_TOAST_BODY: String(body ?? ''),
+          DSH_TOAST_TAG: String(tag ?? '').slice(-16) || 'kanye',
+        },
+      })
+      child.on('error', (e) => toastLog('spawn error: ' + (e?.message || e)))
+      child.on('exit', (code) => toastLog('exit=' + code + ' title=' + title))
+    } catch (e) {
+      toastLog('throw: ' + (e?.message || e))
+    }
+  }
   // /state 下发的版本号：配置内容哈希，客户端据此判断是否需要重应用（ref 变化无事件）。
   const revisionOf = (value) => {
     const text = JSON.stringify(value)
@@ -270,6 +311,12 @@ export function apply(ctx, config) {
     }
     console.log(`[kanye-pet] notify ${id}: "${title}" (reason: ${reasonOrPending})`)
     broadcastEvent()
+    if (HOST_TOAST_FALLBACK && cfg().desktopPetEnabled === false && cfg().desktopNotificationEnabled !== false) {
+      // 内容加时间后缀：Windows 会把“标题+正文完全相同”的重复通知合并、不再弹横幅；
+      // 唯一化后每次回合结束都能弹出。
+      const toastBody = `${body} · ${new Date().toTimeString().slice(0, 8)}`
+      showWindowsToast(title, toastBody, petNotification.tag)
+    }
   }
   const sessionUpdate = () => {
     // 从当前会话列表与 turn 边沿聚合（sessions 服务缺席时保持上次值——宠物照常跑）
@@ -480,7 +527,7 @@ export function apply(ctx, config) {
         const view = applySessionView(base, event)
         if (known === undefined || view !== known) sessionViews.set(id, view)
         // ---- 扫描 event log 中未通知过的 turn/end ----
-        if (cfg().desktopPetEnabled !== false) {
+        if (notificationsEnabled()) {
           const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : []
           if (!lastTurnEndNotif.has(id)) {
             let lastSeq = -1
@@ -503,7 +550,7 @@ export function apply(ctx, config) {
         }
         // ---- 检测 pending interaction 事件（这些不产生 turn/end blocked）----
         // 仅在会话初始化完成后处理，防事件重放期间误发通知
-        if (cfg().desktopPetEnabled !== false && sessionInitialized.has(id)) {
+        if (notificationsEnabled() && sessionInitialized.has(id)) {
           // 审批请求（工具扩权等）
           if (event?.type === 'approval/asked') {
             setPetNotification(id, 'approval', session, 'approval')
@@ -570,7 +617,7 @@ export function apply(ctx, config) {
             // ---- 调试：打印当前状态 ----
             // ---- 轮询兜底：扫描所有会话中未通知的 blocked turn/end ----
             // 仅扫已初始化的会话（sessionInitialized），防事件重放前的误判
-            if (petNotification === null && cfg().desktopPetEnabled !== false
+            if (petNotification === null && notificationsEnabled()
               && sessionsSvc !== undefined && typeof sessionsSvc.list === 'function') {
               try {
                 for (const s of sessionsSvc.list()) {

@@ -465,20 +465,25 @@ window.__ModuleLoader__.load({
 			ctx.effect(() => {
 				const RawNotification = window.Notification;
 				if (typeof RawNotification !== "function") return () => {};
+				const bridge = window.__dshNotifyBridge;
 				const readPetConfig = () => fetch("/kanye-pet/config", { cache: "no-store" }).then(async (r) => {
 					const b = await r.json();
 					return b?.config ?? b ?? {};
 				});
+				let petOn = false;
+				const refreshPetOn = () => {
+					if (bridge?.fire) return;
+					readPetConfig().then((cfg) => {
+						petOn = cfg.desktopPetEnabled === true;
+					}).catch(() => {});
+				};
+				refreshPetOn();
 				function DynamicNotification(title, options) {
-					const bridge = window.__dshNotifyBridge;
 					if (!bridge?.fire) {
-						readPetConfig().then((cfg) => {
-							if (cfg.desktopPetEnabled === true) return;
-							new RawNotification(title, options);
-						}).catch(() => {
-							new RawNotification(title, options);
-						});
-						return this;
+						const suppressed = petOn;
+						refreshPetOn();
+						if (suppressed) return { close() {} };
+						return new RawNotification(title, options);
 					}
 					const payload = {
 						type: "dsh-notification",
@@ -490,9 +495,9 @@ window.__ModuleLoader__.load({
 						force: true
 					};
 					readPetConfig().then((cfg) => {
-						if (cfg.desktopNotificationEnabled !== false) bridge.fire?.(payload);
+						if (cfg.desktopNotificationEnabled !== false) bridge?.fire?.(payload);
 					}).catch(() => {
-						bridge.fire?.(payload);
+						bridge?.fire?.(payload);
 					});
 					return this;
 				}
@@ -502,7 +507,7 @@ window.__ModuleLoader__.load({
 				return () => {
 					window.Notification = RawNotification;
 				};
-			}, "ui-kanye-pet: dynamic notification shim");
+			}, "ui-kanye-pet: desktop notification shim");
 		}
 		//#endregion
 		exports.NS = NS;
