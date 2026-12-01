@@ -25,6 +25,8 @@ export interface BranchRow {
   date: string
   /** 最后一次提交的主题（截断）。 */
   subject: string
+  /** 最后一次提交的作者名（git `%(authorname)`）。 */
+  author: string
   /** 是否为当前检出的分支。 */
   current?: boolean
   /** 领先上游的提交数（仅带上游的本地分支）。 */

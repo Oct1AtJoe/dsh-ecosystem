@@ -78,11 +78,12 @@
   #section-graph { width:520px; }
   .graph-header { display:flex; font-size:11px; color:#6e7781; padding:6px 8px;
     border-bottom:1px solid rgba(128,128,128,0.25); font-weight:600; }
-  .graph-header .c1 { width:44px; } .graph-header .c2 { flex:1; } .graph-header .c3 { width:96px; }
+  .graph-header .c1 { width:44px; } .graph-header .c2 { flex:1; } .graph-header .c3 { width:96px; } .graph-header .ca { width:64px; }
   .graph-row { display:flex; align-items:center; font-size:11.5px; padding:3px 0; color:#24292f; }
   .graph-row .lanes { width:44px; flex:none; }
   .graph-row .msg { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .graph-row .branch { width:96px; flex:none; color:#6e7781; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .graph-row .author { width:64px; flex:none; color:#6e7781; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .graph-sep { border-top:1px solid rgba(128,128,128,0.15); }
 
   /* ===== 右侧栏标签 ===== */
@@ -316,14 +317,14 @@
 
 <!-- ================= 提交图谱 ================= -->
 <section id="section-graph">
-  <div class="graph-header"><span class="c1">线图</span><span class="c2">提交</span><span class="c3">分支</span></div>
-  <div class="graph-row"><span class="lanes">●</span><span class="msg">chore: 初始化示例仓库</span><span class="branch">main</span></div>
-  <div class="graph-row"><span class="lanes">│</span><span class="msg">feat: 商品列表页骨架</span><span class="branch">main</span></div>
-  <div class="graph-row"><span class="lanes">├─●</span><span class="msg">feat: 购物车支持优惠券叠加</span><span class="branch">feature/cart-coupon</span></div>
-  <div class="graph-row"><span class="lanes">│ │</span><span class="msg">test: 补充优惠券计算单测</span><span class="branch">feature/cart-coupon</span></div>
-  <div class="graph-row graph-sep"><span class="lanes">●</span><span class="msg">fix: 修复登录后跳转回原页面</span><span class="branch">fix/login-redirect</span></div>
-  <div class="graph-row"><span class="lanes">│</span><span class="msg">docs: 补充说明文档</span><span class="branch">main</span></div>
-  <div class="graph-row"><span class="lanes">●</span><span class="msg">release: 1.0.0</span><span class="branch">release-1.0</span></div>
+  <div class="graph-header"><span class="c1">线图</span><span class="c2">提交</span><span class="c3">分支</span><span class="ca">提交人</span></div>
+  <div class="graph-row"><span class="lanes">●</span><span class="msg">chore: 初始化示例仓库</span><span class="branch">main</span><span class="author">张伟</span></div>
+  <div class="graph-row"><span class="lanes">│</span><span class="msg">feat: 商品列表页骨架</span><span class="branch">main</span><span class="author">张伟</span></div>
+  <div class="graph-row"><span class="lanes">├─●</span><span class="msg">feat: 购物车支持优惠券叠加</span><span class="branch">feature/cart-coupon</span><span class="author">李娜</span></div>
+  <div class="graph-row"><span class="lanes">│ │</span><span class="msg">test: 补充优惠券计算单测</span><span class="branch">feature/cart-coupon</span><span class="author">李娜</span></div>
+  <div class="graph-row graph-sep"><span class="lanes">●</span><span class="msg">fix: 修复登录后跳转回原页面</span><span class="branch">fix/login-redirect</span><span class="author">王强</span></div>
+  <div class="graph-row"><span class="lanes">│</span><span class="msg">docs: 补充说明文档</span><span class="branch">main</span><span class="author">张伟</span></div>
+  <div class="graph-row"><span class="lanes">●</span><span class="msg">release: 1.0.0</span><span class="branch">release-1.0</span><span class="author">陈静</span></div>
 </section>
 
 <!-- ================= 右侧栏标签 ================= -->

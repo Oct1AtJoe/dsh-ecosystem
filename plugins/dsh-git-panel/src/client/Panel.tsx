@@ -114,6 +114,7 @@ body[data-ds-custom-theme] .dsh-gp-changes-pre {
 .dsh-gp-row-bottom { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted); min-width:0; }
 .dsh-gp-row-bottom .commit-msg { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:1; min-width:0; }
 .dsh-gp-row-bottom .commit-date { flex:none; opacity:0.85; font-variant-numeric:tabular-nums; }
+.dsh-gp-row-bottom .commit-author { flex:none; max-width:88px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; opacity:0.85; }
 .dsh-gp-badge { font-size:11px; padding:1px 6px; border-radius:8px; background:var(--panel-bg); color:var(--muted); white-space:nowrap; }
 .dsh-gp-badge.current { background:var(--current); color:#fff; }
 .dsh-gp-badge.ahead { color:var(--current); }
@@ -561,7 +562,8 @@ function areBranchesEqual(a: BranchesView | null, b: BranchesView | null): boole
       l1.current !== l2.current ||
       l1.ahead !== l2.ahead ||
       l1.behind !== l2.behind ||
-      l1.subject !== l2.subject
+      l1.subject !== l2.subject ||
+      l1.author !== l2.author
     ) return false
   }
   for (let i = 0; i < a.remote.length; i++) {
@@ -571,7 +573,8 @@ function areBranchesEqual(a: BranchesView | null, b: BranchesView | null): boole
       r1.name !== r2.name ||
       r1.sha !== r2.sha ||
       r1.date !== r2.date ||
-      r1.subject !== r2.subject
+      r1.subject !== r2.subject ||
+      r1.author !== r2.author
     ) return false
   }
   return true
@@ -636,7 +639,8 @@ const BranchRowView = memo(function BranchRowView(props: {
     isCurrent ? <span key="c" className="dsh-gp-badge current">{t('badge.current')}</span> : null,
   ]
   const dateText = row.date ? row.date.slice(5, 16).replace('T', ' ') : ''
-  const commitFull = `${row.subject ?? ''}${dateText ? ` (${dateText})` : ''}`
+  const authorText = row.author ?? ''
+  const commitFull = `${row.subject ?? ''}${authorText ? ` · ${authorText}` : ''}${dateText ? ` (${dateText})` : ''}`
   return (
     <div
       className="dsh-gp-row"
@@ -661,6 +665,7 @@ const BranchRowView = memo(function BranchRowView(props: {
       {row.subject || dateText ? (
         <div className="dsh-gp-row-bottom" title={commitFull}>
           <span className="commit-msg">{row.subject || '—'}</span>
+          {authorText ? <span className="commit-author" title={authorText}>{authorText}</span> : null}
           {dateText ? <span className="commit-date">{dateText}</span> : null}
         </div>
       ) : null}
@@ -831,6 +836,56 @@ export function branchColumnWidth(tips: Record<string, string>, usableWidth: num
   return Math.min(need, Math.max(64, Math.floor(usableWidth * 0.3)))
 }
 
+/** 作者列最小可见宽度：低于此值列头「提交人」不可读，直接隐藏整列。 */
+const AUTHOR_MIN_WIDTH = 48
+/** 作者列最大宽度与占净宽上限，避免挤占提交列（主内容）。 */
+const AUTHOR_MAX_WIDTH = 96
+const AUTHOR_MAX_RATIO = 0.2
+
+/**
+ * 由实际作者名推导作者列宽（与 branchColumnWidth 同思路）。
+ *
+ * 净宽太小、连最小宽度都放不下时返回 0，由调用方隐藏整列，而不是把提交列挤没。
+ */
+export function authorColumnWidth(authors: Iterable<string>, usableWidth: number): number {
+  let need = AUTHOR_MIN_WIDTH
+  for (const name of authors) {
+    const w = Math.ceil(labelWidth(name)) + 16
+    if (w > need) need = w
+  }
+  const cap = Math.min(AUTHOR_MAX_WIDTH, Math.floor(usableWidth * AUTHOR_MAX_RATIO))
+  return cap < AUTHOR_MIN_WIDTH ? 0 : Math.min(need, cap)
+}
+
+/** 图谱列宽分配结果（作者列可能被隐藏为 0）。 */
+export interface GraphColumnWidths {
+  authorWidth: number
+  commitWidth: number
+}
+
+/**
+ * 分配图谱列宽，并保证提交列保底 60px。
+ *
+ * 提交列是主内容：先按 authorColumnWidth 给作者列；若剩余提交列不足 60px，
+ * 就整列让出作者列（authorWidth = 0）继续计算，而不是压缩提交列。
+ */
+export function computeGraphColumns(input: {
+  usableWidth: number
+  textX: number
+  branchWidth: number
+  dateWidth: number
+  authors: Iterable<string>
+}): GraphColumnWidths {
+  const { usableWidth, textX, branchWidth, dateWidth, authors } = input
+  const rawCommit = (authorWidth: number): number =>
+    usableWidth - textX - branchWidth - dateWidth - authorWidth
+  const suggested = authorColumnWidth(authors, usableWidth)
+  if (suggested > 0 && rawCommit(suggested) >= 60) {
+    return { authorWidth: suggested, commitWidth: Math.max(60, rawCommit(suggested)) }
+  }
+  return { authorWidth: 0, commitWidth: Math.max(60, rawCommit(0)) }
+}
+
 /**
  * 图谱标签页的 SVG 主体，按其几何信息做 memo：点击某个节点只更新详情条，
  * 因此 300 个提交的 DOM 在点击时不会重建。被截断的文本按每列的宽度缓存，
@@ -843,13 +898,14 @@ const GraphSvg = memo(function GraphSvg(props: {
   textX: number
   commitWidth: number
   branchWidth: number
+  authorWidth: number
   dateWidth: number
   graphWidth: number
   height: number
   onSelect: (commit: LayoutCommit) => void
   onContextMenu?: (event: React.MouseEvent, commit: LayoutCommit) => void
 }): React.ReactElement {
-  const { layout, graph, textX, commitWidth, branchWidth, dateWidth, graphWidth, height, onSelect, onContextMenu } = props
+  const { layout, graph, textX, commitWidth, branchWidth, authorWidth, dateWidth, graphWidth, height, onSelect, onContextMenu } = props
   const rootRef = useRef<SVGSVGElement>(null)  // 可见行的窗口；Infinity = "尚未测量"（渲染全部内容，
   // 直到 layout effect 测量出真实视口）。
   const [viewport, setViewport] = useState({ first: 0, last: Infinity })
@@ -931,6 +987,11 @@ const GraphSvg = memo(function GraphSvg(props: {
   const dates = useMemo(
     () => new Map(layout.map((c) => [c.sha, formatCommitDate(c.date)])),
     [layout],
+  )
+  // 作者列文本按列宽截断缓存；authorWidth 为 0（列隐藏）时仍缓存但不渲染。
+  const authors = useMemo(
+    () => new Map(layout.map((c) => [c.sha, fitByWidth(c.author, Math.max(0, authorWidth - 4))])),
+    [layout, authorWidth],
   )
 
   const isTipCommit = (commit: LayoutCommit): boolean =>
@@ -1014,7 +1075,7 @@ const GraphSvg = memo(function GraphSvg(props: {
           return (
             <text
               key={`branch-${row}`}
-              x={graphWidth - dateWidth - branchWidth / 2}
+              x={graphWidth - dateWidth - authorWidth - branchWidth / 2}
               y={yOf(row) + 4}
               fontSize={info.isTip ? '11' : '10.5'}
               textAnchor="middle"
@@ -1028,6 +1089,25 @@ const GraphSvg = memo(function GraphSvg(props: {
             </text>
           )
         })}
+      {authorWidth > 0
+        ? layout
+          .filter((commit) => inWindow(commit.row))
+          .map((commit) => (
+            <text
+              key={`author-${commit.sha}`}
+              x={graphWidth - dateWidth - authorWidth / 2}
+              y={yOf(commit.row) + 4}
+              fontSize="10.5"
+              textAnchor="middle"
+              fill="var(--muted)"
+              opacity={0.8}
+              style={{ cursor: 'default', pointerEvents: 'none' }}
+            >
+              <title>{commit.author}</title>
+              {authors.get(commit.sha) ?? commit.author}
+            </text>
+          ))
+        : null}
       {layout
         .filter((commit) => inWindow(commit.row))
         .map((commit) => {
@@ -1181,8 +1261,20 @@ export const GraphViewComponent = memo(function GraphViewComponent(props: {
   )
   const dateWidth = 72
 
-  // 4. 剩余空间 100% 灌注给提交列
-  const commitWidth = Math.max(60, usableWidth - textX - branchWidth - dateWidth)
+  // 4. 作者列宽：随实际作者名自适应；净宽不足时整列隐藏（0），保证提交列保底 60px。
+  const columns = useMemo(
+    () => computeGraphColumns({
+      usableWidth,
+      textX,
+      branchWidth,
+      dateWidth,
+      authors: layout.map((c) => c.author),
+    }),
+    [usableWidth, textX, branchWidth, dateWidth, layout],
+  )
+  const { authorWidth, commitWidth } = columns
+
+  // 5. 剩余空间灌注给提交列（computeGraphColumns 已保证 >= 60）
   const graphWidth = usableWidth
 
   // 清除历史误存的 localStorage 锁死宽度，确保拉宽侧边栏时永远全响应式自适应
@@ -1291,6 +1383,11 @@ export const GraphViewComponent = memo(function GraphViewComponent(props: {
         <div style={{ width: branchWidth, textAlign: 'center', fontWeight: 600, flexShrink: 0 }}>
           {t('graph.col.branch')}
         </div>
+        {authorWidth > 0 ? (
+          <div style={{ width: authorWidth, textAlign: 'center', fontWeight: 600, flexShrink: 0 }}>
+            {t('graph.col.author')}
+          </div>
+        ) : null}
         <div style={{ width: dateWidth, textAlign: 'center', fontWeight: 600, flexShrink: 0 }}>
           {t('graph.col.date')}
         </div>
@@ -1306,6 +1403,7 @@ export const GraphViewComponent = memo(function GraphViewComponent(props: {
           textX={textX}
           commitWidth={commitWidth}
           branchWidth={branchWidth}
+          authorWidth={authorWidth}
           dateWidth={dateWidth}
           graphWidth={graphWidth}
           height={height}

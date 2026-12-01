@@ -2,6 +2,11 @@
 
 `dsh-git-panel` 的版本变更记录。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.36] - 2026-12-01
+
+### Added
+- **图谱与分支列表新增「提交人」列**：提交图谱表头改为「线图 / 提交 / 分支 / 提交人 / 日期」五列，每行在分支与日期之间显示作者名（过长以 `…` 截断，悬停给出完整作者）；分支列表每个分支行同时显示该分支顶端提交的作者。作者列宽随最长作者名自适应（48–96px、占净宽 ≤20%），窄面板下自动隐藏以保证提交列保底 60px。宿主 `branches()` 的 `for-each-ref` 增取 `%(authorname)`（一次遍历，无额外 git 调用），`BranchRow` 新增 `author` 字段；图谱数据本已带 `%an`，无需改动。
+
 ## [0.1.35] - 2026-11-30
 
 ### Fixed

@@ -463,6 +463,7 @@ var DICTS = {
     "graph.col.lanes": "\u7EBF\u56FE",
     "graph.col.commit": "\u63D0\u4EA4",
     "graph.col.branch": "\u5206\u652F",
+    "graph.col.author": "\u63D0\u4EA4\u4EBA",
     "graph.col.date": "\u65E5\u671F",
     "graph.col.resize": "\u8C03\u6574\u63D0\u4EA4\u5217\u5BBD \xB7 \u53CC\u51FB\u8FD8\u539F",
     "graph.filter.label": "\u5F53\u524D\u5206\u652F\uFF1A",
@@ -711,6 +712,7 @@ var DICTS = {
     "graph.col.lanes": "Lanes",
     "graph.col.commit": "Commit",
     "graph.col.branch": "Branch",
+    "graph.col.author": "Author",
     "graph.col.date": "Date",
     "graph.col.resize": "Drag to resize \xB7 double-click to reset",
     "graph.filter.label": "Branch:",
@@ -959,6 +961,7 @@ var DICTS = {
     "graph.col.lanes": "Carriles",
     "graph.col.commit": "Commit",
     "graph.col.branch": "Rama",
+    "graph.col.author": "Autor",
     "graph.col.date": "Fecha",
     "graph.col.resize": "Arrastrar para ajustar \xB7 doble clic para restablecer",
     "graph.filter.label": "Rama:",
@@ -1737,6 +1740,7 @@ body[data-ds-custom-theme] .dsh-gp-changes-pre {
 .dsh-gp-row-bottom { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted); min-width:0; }
 .dsh-gp-row-bottom .commit-msg { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:1; min-width:0; }
 .dsh-gp-row-bottom .commit-date { flex:none; opacity:0.85; font-variant-numeric:tabular-nums; }
+.dsh-gp-row-bottom .commit-author { flex:none; max-width:88px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; opacity:0.85; }
 .dsh-gp-badge { font-size:11px; padding:1px 6px; border-radius:8px; background:var(--panel-bg); color:var(--muted); white-space:nowrap; }
 .dsh-gp-badge.current { background:var(--current); color:#fff; }
 .dsh-gp-badge.ahead { color:var(--current); }
@@ -2131,12 +2135,12 @@ function areBranchesEqual(a, b) {
   for (let i = 0; i < a.local.length; i++) {
     const l1 = a.local[i];
     const l2 = b.local[i];
-    if (l1.name !== l2.name || l1.sha !== l2.sha || l1.date !== l2.date || l1.current !== l2.current || l1.ahead !== l2.ahead || l1.behind !== l2.behind || l1.subject !== l2.subject) return false;
+    if (l1.name !== l2.name || l1.sha !== l2.sha || l1.date !== l2.date || l1.current !== l2.current || l1.ahead !== l2.ahead || l1.behind !== l2.behind || l1.subject !== l2.subject || l1.author !== l2.author) return false;
   }
   for (let i = 0; i < a.remote.length; i++) {
     const r1 = a.remote[i];
     const r2 = b.remote[i];
-    if (r1.name !== r2.name || r1.sha !== r2.sha || r1.date !== r2.date || r1.subject !== r2.subject) return false;
+    if (r1.name !== r2.name || r1.sha !== r2.sha || r1.date !== r2.date || r1.subject !== r2.subject || r1.author !== r2.author) return false;
   }
   return true;
 }
@@ -2190,7 +2194,8 @@ var BranchRowView = (0, import_react4.memo)(function BranchRowView2(props) {
     isCurrent ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-gp-badge current", children: t2("badge.current") }, "c") : null
   ];
   const dateText = row.date ? row.date.slice(5, 16).replace("T", " ") : "";
-  const commitFull = `${row.subject ?? ""}${dateText ? ` (${dateText})` : ""}`;
+  const authorText = row.author ?? "";
+  const commitFull = `${row.subject ?? ""}${authorText ? ` \xB7 ${authorText}` : ""}${dateText ? ` (${dateText})` : ""}`;
   return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
     "div",
     {
@@ -2217,6 +2222,7 @@ ${t2("row.clickToGraph")}` : ""}`,
         ] }),
         row.subject || dateText ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-gp-row-bottom", title: commitFull, children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "commit-msg", children: row.subject || "\u2014" }),
+          authorText ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "commit-author", title: authorText, children: authorText }) : null,
           dateText ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "commit-date", children: dateText }) : null
         ] }) : null
       ]
@@ -2326,8 +2332,29 @@ function branchColumnWidth(tips, usableWidth) {
   }
   return Math.min(need, Math.max(64, Math.floor(usableWidth * 0.3)));
 }
+var AUTHOR_MIN_WIDTH = 48;
+var AUTHOR_MAX_WIDTH = 96;
+var AUTHOR_MAX_RATIO = 0.2;
+function authorColumnWidth(authors, usableWidth) {
+  let need = AUTHOR_MIN_WIDTH;
+  for (const name of authors) {
+    const w = Math.ceil(labelWidth(name)) + 16;
+    if (w > need) need = w;
+  }
+  const cap = Math.min(AUTHOR_MAX_WIDTH, Math.floor(usableWidth * AUTHOR_MAX_RATIO));
+  return cap < AUTHOR_MIN_WIDTH ? 0 : Math.min(need, cap);
+}
+function computeGraphColumns(input) {
+  const { usableWidth, textX, branchWidth, dateWidth, authors } = input;
+  const rawCommit = (authorWidth) => usableWidth - textX - branchWidth - dateWidth - authorWidth;
+  const suggested = authorColumnWidth(authors, usableWidth);
+  if (suggested > 0 && rawCommit(suggested) >= 60) {
+    return { authorWidth: suggested, commitWidth: Math.max(60, rawCommit(suggested)) };
+  }
+  return { authorWidth: 0, commitWidth: Math.max(60, rawCommit(0)) };
+}
 var GraphSvg = (0, import_react4.memo)(function GraphSvg2(props) {
-  const { layout, graph, textX, commitWidth, branchWidth, dateWidth, graphWidth, height, onSelect, onContextMenu } = props;
+  const { layout, graph, textX, commitWidth, branchWidth, authorWidth, dateWidth, graphWidth, height, onSelect, onContextMenu } = props;
   const rootRef = (0, import_react4.useRef)(null);
   const [viewport, setViewport] = (0, import_react4.useState)({ first: 0, last: Infinity });
   (0, import_react4.useLayoutEffect)(() => {
@@ -2395,6 +2422,10 @@ var GraphSvg = (0, import_react4.memo)(function GraphSvg2(props) {
   const dates = (0, import_react4.useMemo)(
     () => new Map(layout.map((c) => [c.sha, formatCommitDate(c.date)])),
     [layout]
+  );
+  const authors = (0, import_react4.useMemo)(
+    () => new Map(layout.map((c) => [c.sha, fitByWidth(c.author, Math.max(0, authorWidth - 4))])),
+    [layout, authorWidth]
   );
   const isTipCommit = (commit) => tipBranches.some(([, sha]) => sha === commit.sha);
   const nodeFill = (commit) => {
@@ -2489,7 +2520,7 @@ Date: ${commit.date}` }),
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
         "text",
         {
-          x: graphWidth - dateWidth - branchWidth / 2,
+          x: graphWidth - dateWidth - authorWidth - branchWidth / 2,
           y: yOf(row) + 4,
           fontSize: info.isTip ? "11" : "10.5",
           textAnchor: "middle",
@@ -2508,6 +2539,23 @@ Date: ${commit.date}` }),
         `branch-${row}`
       );
     }),
+    authorWidth > 0 ? layout.filter((commit) => inWindow(commit.row)).map((commit) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      "text",
+      {
+        x: graphWidth - dateWidth - authorWidth / 2,
+        y: yOf(commit.row) + 4,
+        fontSize: "10.5",
+        textAnchor: "middle",
+        fill: "var(--muted)",
+        opacity: 0.8,
+        style: { cursor: "default", pointerEvents: "none" },
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("title", { children: commit.author }),
+          authors.get(commit.sha) ?? commit.author
+        ]
+      },
+      `author-${commit.sha}`
+    )) : null,
     layout.filter((commit) => inWindow(commit.row)).map((commit) => {
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
         "text",
@@ -2618,7 +2666,17 @@ var GraphViewComponent = (0, import_react4.memo)(function GraphViewComponent2(pr
     [graph.tips, usableWidth]
   );
   const dateWidth = 72;
-  const commitWidth = Math.max(60, usableWidth - textX - branchWidth - dateWidth);
+  const columns = (0, import_react4.useMemo)(
+    () => computeGraphColumns({
+      usableWidth,
+      textX,
+      branchWidth,
+      dateWidth,
+      authors: layout.map((c) => c.author)
+    }),
+    [usableWidth, textX, branchWidth, dateWidth, layout]
+  );
+  const { authorWidth, commitWidth } = columns;
   const graphWidth = usableWidth;
   (0, import_react4.useEffect)(() => {
     try {
@@ -2710,6 +2768,7 @@ var GraphViewComponent = (0, import_react4.memo)(function GraphViewComponent2(pr
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { width: lanesWidth, textAlign: "center", fontWeight: 600, flexShrink: 0 }, children: t2("graph.col.lanes") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { flex: 1, textAlign: "center", fontWeight: 600, minWidth: 0 }, children: t2("graph.col.commit") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { width: branchWidth, textAlign: "center", fontWeight: 600, flexShrink: 0 }, children: t2("graph.col.branch") }),
+          authorWidth > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { width: authorWidth, textAlign: "center", fontWeight: 600, flexShrink: 0 }, children: t2("graph.col.author") }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { width: dateWidth, textAlign: "center", fontWeight: 600, flexShrink: 0 }, children: t2("graph.col.date") })
         ]
       }
@@ -2722,6 +2781,7 @@ var GraphViewComponent = (0, import_react4.memo)(function GraphViewComponent2(pr
         textX,
         commitWidth,
         branchWidth,
+        authorWidth,
         dateWidth,
         graphWidth,
         height,

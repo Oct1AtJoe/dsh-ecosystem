@@ -385,7 +385,7 @@ export class GitService {
     // 一趟遍历本地 + 远程引用。下面会剥离完整引用名
     // （refname:short 会抹掉 heads/remotes 的区别）。
     const run = await this.runner.run(
-      ['for-each-ref', '--sort=-committerdate', '--format=' + `%(refname)${FIELD}%(objectname:short)${FIELD}%(committerdate:iso8601)${FIELD}%(subject)${FIELD}%(upstream:short)${FIELD}%(upstream:track)${REC}`, 'refs/heads', 'refs/remotes'],
+      ['for-each-ref', '--sort=-committerdate', '--format=' + `%(refname)${FIELD}%(objectname:short)${FIELD}%(committerdate:iso8601)${FIELD}%(subject)${FIELD}%(authorname)${FIELD}%(upstream:short)${FIELD}%(upstream:track)${REC}`, 'refs/heads', 'refs/remotes'],
       canonical,
     )
     if (run.exitCode !== 0) {
@@ -398,7 +398,7 @@ export class GitService {
     const remote: BranchRow[] = []
 
     for (const record of splitRecords(run.stdout)) {
-      const [ref, sha, date, subject, upstream, track] = record.split(FIELD)
+      const [ref, sha, date, subject, author, upstream, track] = record.split(FIELD)
       if (!ref || !sha) continue
       const isRemote = ref.startsWith('refs/remotes/')
       const name = isRemote ? ref.slice('refs/remotes/'.length) : ref.slice('refs/heads/'.length)
@@ -407,6 +407,7 @@ export class GitService {
         sha: sanitize(sha),
         date: sanitize(date),
         subject: sanitize(subject ?? '').slice(0, 80),
+        author: sanitize(author ?? '').slice(0, 60),
         current: !isRemote && name === current,
       }
       // %(upstream:track) 形如 "[ahead 2, behind 1]"，与上游同步时为空串。

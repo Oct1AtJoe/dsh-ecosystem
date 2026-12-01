@@ -51,6 +51,7 @@ async function main(): Promise<void> {
   const main = branches.local.find((b) => b.name === 'main')
   check('本地分支含 main/feature/alpha', branches.local.some((b) => b.name === 'feature/alpha') && !!main)
   check('main 领先上游 1', main?.ahead === 1, `ahead=${main?.ahead}`)
+  check('main 作者名非空', !!main?.author, `author=${main?.author}`)
   check('main 落后上游 1', main?.behind === 1, `behind=${main?.behind}`)
   check('远程分支含 origin/main', branches.remote.some((b) => b.name === 'origin/main'))
   check('当前标记正确', branches.local.find((b) => b.name === 'main')?.current === true)

@@ -11,7 +11,7 @@
  * 用真实实现而非复制逻辑，避免自检与实现漂移。
  * 运行：npx esbuild scripts/test-branch-width.ts --bundle --platform=node --format=esm | node --input-type=module
  */
-import { branchColumnWidth } from '../src/client/Panel.tsx'
+import { branchColumnWidth, computeGraphColumns } from '../src/client/Panel.tsx'
 
 function check(name: string, ok: boolean, extra = ''): void {
   console.log(`${ok ? '✅' : '❌'} ${name}${extra ? ` — ${extra}` : ''}`)
@@ -48,7 +48,8 @@ for (const panelWidth of [300, 400]) {
   const bw = branchColumnWidth(tips, usable)
   const cap = Math.max(64, Math.floor(usable * 0.3))
   check(`面板 ${panelWidth}px：分支列不超过净宽 30%`, bw <= cap, `列宽 ${bw}px，上限 ${cap}px`)
-  check(`面板 ${panelWidth}px：提交列仍有可用空间`, usable - 52 - 6 - bw - 72 > 0, String(usable - 52 - 6 - bw - 72))
+  const cols = computeGraphColumns({ usableWidth: usable, textX: 58, branchWidth: bw, dateWidth: 72, authors: ['张伟', 'Alex Johnson'] })
+  check(`面板 ${panelWidth}px：提交列仍 >=60px 且有作者列时成立`, cols.commitWidth >= 60 && (cols.authorWidth === 0 || cols.commitWidth >= 60), `commit=${cols.commitWidth} author=${cols.authorWidth}`)
 }
 
 // ---- 短分支名不该撑出多余宽度 ----
