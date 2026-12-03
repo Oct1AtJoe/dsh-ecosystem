@@ -5,6 +5,8 @@
 > ⚠️ 本补丁作用于 `E:\dshDesktop`（官方 Electron 桌面端），**不是** `C:\dsh-ecosystem\desktop` 那套自研 Tauri 壳
 > ——后者自带 pet 窗口实现，不需要本补丁。
 
+> 🚨 **改本补丁前必读（2026-12-01 实踩）**：`revert.mjs` 会把 `lib/main.js` **整体还原成“本补丁首次安装时的备份”**。若之后还打过其它改 `main.js` 的补丁（`dsh-desktop-net-fetch`、`dsh-desktop-window-state` 等），它们会一起被还原丢失 —— 症状是**窗口位置/大小不再记忆**、`dsh-app://` 转发异常。所以 `revert → patch` 之后必须**按序重打并逐个 verify**：`desktop-menu`（前置）→ `kanye-pet-electron` → `dsh-desktop-net-fetch` → `dsh-desktop-window-state` → `dsh-gateway-heartbeat` → `dsh-host-profile-bom`。
+
 ---
 
 ## 为什么需要它（关键事实，改前必读）
